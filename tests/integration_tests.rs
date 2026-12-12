@@ -1804,3 +1804,80 @@ async fn test_phase2_bitbucket_discovery_pr_workflows_and_auto_base_diff() {
         "src/main/java/com/example/PaymentService.java"
     );
 }
+
+#[tokio::test]
+async fn default_head_is_independent_of_last_fetch_and_regex_preserves_totals() {
+    let upstream = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let bare = create_multilang_upstream_repo(upstream.path(), "PAY", "gateway");
+    let main = run_git(&bare, &["rev-parse", "main"]);
+    let app = build_router(AppState::new(test_config(upstream.path(), data.path())).unwrap());
+    let (st, _, pr) = send_json(
+        &app,
+        "POST",
+        "/v1/code/tree",
+        Some(json!({
+            "project_key":"PAY","repo_slug":"gateway","git_ref":"pr:42"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_ne!(pr["resolved_commit"], main);
+    let mut request = json!({"project_key":"PAY","repo_slug":"gateway","path_glob":"*.java","query":r"\x63harge","is_regex":true,"limit":1});
+    let (st, _, hits) =
+        send_json(&app, "POST", "/v1/code/usages", Some(request.clone()), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hits["resolved_commit"], main);
+    assert_eq!(hits["total_matches"], 2);
+    assert_eq!(hits["truncated"], true);
+    assert_eq!(hits["usages"].as_array().unwrap().len(), 1);
+    request["limit"] = json!(10);
+    request["query"] = json!("charge");
+    request["is_regex"] = json!(false);
+    let (_, _, full) = send_json(&app, "POST", "/v1/code/usages", Some(request), None).await;
+    assert_eq!(hits["usages"][0], full["usages"][0]);
+    assert_eq!(hits["total_matches"], full["total_matches"]);
+}
+
+#[tokio::test]
+async fn diff_uses_both_versions_and_excludes_unchanged_context() {
+    let upstream = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let repo = upstream.path().join("scm/PAY/gateway.git");
+    std::fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    let before = "struct Pay;\nimpl Pay {\n fn untouched() {}\n fn removed() {}\n fn kept() {}\n fn updated() { run(); }\n}\n";
+    write_repo_file(&repo, "a.rs", before);
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "initial"]);
+    run_git(&repo, &["checkout", "-b", "feature"]);
+    write_repo_file(
+        &repo,
+        "a.rs",
+        &before
+            .replace(" fn removed() {}\n", "")
+            .replace("run();", "check();"),
+    );
+    run_git(&repo, &["commit", "-am", "update"]);
+    let app = build_router(AppState::new(test_config(upstream.path(), data.path())).unwrap());
+    for context in [0, 3, 10] {
+        let (st, _, diff) = send_json(
+            &app,
+            "POST",
+            "/v1/code/diff",
+            Some(json!({
+                "project_key":"PAY","repo_slug":"gateway","base_ref":"main","head_ref":"feature",
+                "context_lines":context,"include_patch":false
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{diff}");
+        assert_eq!(
+            diff["files"][0]["affected_symbols"],
+            json!(["Pay.removed", "Pay.updated"]),
+            "{diff}"
+        );
+    }
+}

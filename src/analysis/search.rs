@@ -1,8 +1,9 @@
-use std::collections::BTreeSet;
+use std::sync::Arc;
 
+use super::{outline, ParsedFileIndex, SymbolCache};
 use regex::Regex;
 use strsim::levenshtein;
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 use crate::analysis::languages::SupportedLanguage;
 use crate::models::{MatchMode, SymbolKind, SymbolNode, UsageMatch, UsageScopeFilter};
@@ -139,8 +140,12 @@ pub fn matches_symbol_query(
 
 /// Find the innermost AST symbol enclosing `line_1based`, returning its `qualified_name`.
 pub fn find_enclosing_symbol(symbols: &[SymbolNode], line_1based: usize) -> Option<String> {
+    enclosing_in_flat(&flatten_symbols(symbols), line_1based)
+}
+
+fn enclosing_in_flat(symbols: &[&SymbolNode], line_1based: usize) -> Option<String> {
     let mut best: Option<(usize, &str)> = None;
-    for sym in flatten_symbols(symbols) {
+    for sym in symbols {
         if sym.start_line <= line_1based && line_1based <= sym.end_line {
             let span = sym.end_line.saturating_sub(sym.start_line);
             match best {
@@ -177,66 +182,123 @@ pub fn format_numbered_lines(source: &str, start_line: usize, end_line: usize) -
     out
 }
 
-/// Search for usages/references in a single file with optional Tree-sitter AST scope filtering.
-pub fn find_usages_in_file(
-    path: &str,
-    source: &str,
-    symbols: &[SymbolNode],
-    regex: &Regex,
-    scope_filter: UsageScopeFilter,
-    context_lines: usize,
-) -> Vec<UsageMatch> {
-    // Fast pre-check: if regex doesn't match anywhere in the file, skip AST parsing entirely.
-    if !regex.is_match(source) {
-        return Vec::new();
+/// Count distinct matching lines, retaining only the first page per file.
+/// Render after merging files so discarded results never allocate snippets.
+pub(crate) struct UsageLines {
+    pub total: usize,
+    lines: Vec<usize>,
+    starts: Vec<usize>,
+    index: Arc<ParsedFileIndex>,
+}
+
+impl UsageLines {
+    pub fn render(
+        &self,
+        path: &str,
+        source: &str,
+        context: usize,
+        limit: usize,
+    ) -> Vec<UsageMatch> {
+        let flat = flatten_symbols(&self.index.symbols);
+        self.lines
+            .iter()
+            .take(limit)
+            .map(|&line| {
+                let start = line.saturating_sub(context).max(1);
+                let end = (line + context).min(self.starts.len());
+                let width = end.to_string().len().max(2);
+                let mut snippet = String::new();
+                for n in start..=end {
+                    use std::fmt::Write;
+                    if n > start {
+                        snippet.push('\n');
+                    }
+                    let stop = self.starts.get(n).copied().unwrap_or(source.len());
+                    let text = source[self.starts[n - 1]..stop]
+                        .lines()
+                        .next()
+                        .unwrap_or("");
+                    write!(snippet, "{n:>width$} | {text}").unwrap();
+                }
+                UsageMatch {
+                    path: path.to_owned(),
+                    line,
+                    snippet,
+                    enclosing_symbol: enclosing_in_flat(&flat, line),
+                }
+            })
+            .collect()
     }
+}
 
-    let lang = SupportedLanguage::from_path(path);
-    let needs_ast = lang.is_ast_supported() && !matches!(scope_filter, UsageScopeFilter::All);
+pub(crate) struct UsageQuery<'a> {
+    pub regex: &'a Regex,
+    pub is_regex: bool,
+    pub scope: UsageScopeFilter,
+    pub limit: usize,
+}
 
-    let tree = if needs_ast {
-        lang.ts_language().and_then(|ts_lang| {
-            let mut parser = Parser::new();
-            parser.set_language(&ts_lang).ok()?;
-            parser.parse(source, None)
-        })
-    } else {
-        None
-    };
-
-    // Precompute line start byte offsets for O(log N) byte-offset -> 1-based line mapping.
-    let line_starts = compute_line_starts(source);
-    let total_lines = line_starts.len();
-
-    let mut matched_lines = BTreeSet::new();
-    for m in regex.find_iter(source) {
-        if let Some(ref parsed_tree) = tree {
-            if !passes_ast_scope_filter(parsed_tree.root_node(), m.start(), m.end(), scope_filter) {
+impl UsageQuery<'_> {
+    pub fn scan(
+        &self,
+        cache: &SymbolCache,
+        sha: &str,
+        path: &str,
+        source: &str,
+    ) -> Option<UsageLines> {
+        if !self.regex.is_match(source) {
+            return None;
+        }
+        let lang = SupportedLanguage::from_path(path);
+        let tree = if !matches!(self.scope, UsageScopeFilter::All) && lang.is_ast_supported() {
+            Some(outline::parse_tree(lang, source)?)
+        } else {
+            None
+        };
+        if tree.is_none() && matches!(self.scope, UsageScopeFilter::CallSitesOnly) {
+            return None;
+        }
+        let starts = compute_line_starts(source);
+        let mut lines = Vec::new();
+        let mut total = 0;
+        let mut last = 0;
+        for m in self.regex.find_iter(source) {
+            let line = byte_offset_to_line(&starts, m.start());
+            if line == last {
                 continue;
             }
-        }
-        let line_no = byte_offset_to_line(&line_starts, m.start());
-        matched_lines.insert(line_no);
-    }
-
-    // Drop `tree` before building snippets.
-    drop(tree);
-
-    matched_lines
-        .into_iter()
-        .map(|line_no| {
-            let start = line_no.saturating_sub(context_lines).max(1);
-            let end = (line_no + context_lines).min(total_lines.max(1));
-            let snippet = format_numbered_lines(source, start, end);
-            let enclosing_symbol = find_enclosing_symbol(symbols, line_no);
-            UsageMatch {
-                path: path.to_string(),
-                line: line_no,
-                enclosing_symbol,
-                snippet,
+            if let Some(t) = &tree {
+                if !passes_ast_scope_filter(
+                    t.root_node(),
+                    m.start(),
+                    m.end(),
+                    self.scope,
+                    self.is_regex,
+                ) {
+                    continue;
+                }
             }
+            total += 1;
+            last = line;
+            if total <= self.limit {
+                lines.push(line);
+            }
+        }
+        if total == 0 {
+            return None;
+        }
+        let index = if tree.is_some() {
+            cache.index_tree(sha, lang, source, tree.as_ref())
+        } else {
+            cache.get_or_parse(sha, path, source)
+        };
+        Some(UsageLines {
+            total,
+            lines,
+            starts,
+            index,
         })
-        .collect()
+    }
 }
 
 fn compute_line_starts(source: &str) -> Vec<usize> {
@@ -262,39 +324,66 @@ fn passes_ast_scope_filter(
     start_byte: usize,
     end_byte: usize,
     scope_filter: UsageScopeFilter,
+    is_regex: bool,
 ) -> bool {
-    if matches!(scope_filter, UsageScopeFilter::All) {
-        return true;
-    }
-
-    let Some(node) = root.descendant_for_byte_range(start_byte, end_byte.max(start_byte)) else {
-        return true;
+    let Some(node) = root.descendant_for_byte_range(start_byte, end_byte) else {
+        return false;
     };
-
-    // Walk up the AST to check for comment/string exclusion and (for CallSitesOnly) call nodes.
     let mut cur = Some(node);
-    let mut passed_through_arguments = false;
-    let mut inside_call_site = false;
-
+    let mut interpolated = false;
+    let mut matched = matches!(scope_filter, UsageScopeFilter::CodeOnly);
     while let Some(n) = cur {
-        let kind = n.kind();
-        if is_comment_or_string_kind(kind) {
+        if matches!(n.kind(), "interpolation" | "template_substitution") {
+            interpolated = true;
+        }
+        if is_comment_or_string_kind(n.kind()) && !interpolated {
             return false;
         }
-        if matches!(scope_filter, UsageScopeFilter::CallSitesOnly) {
-            if is_argument_list_kind(kind) {
-                passed_through_arguments = true;
-            } else if is_call_node_kind(kind) && !passed_through_arguments {
-                inside_call_site = true;
+        if !matched {
+            if let Some(target) = call_target(n) {
+                matched = if is_regex {
+                    target.start_byte() <= start_byte && end_byte <= target.end_byte()
+                } else {
+                    target.byte_range() == (start_byte..end_byte)
+                };
             }
         }
         cur = n.parent();
     }
+    matched
+}
 
-    match scope_filter {
-        UsageScopeFilter::All => true,
-        UsageScopeFilter::CodeOnly => true,
-        UsageScopeFilter::CallSitesOnly => inside_call_site,
+/// Resolve only the called name. Receiver, type arguments and ordinary
+/// arguments are not calls, even when they share the same identifier.
+fn call_target(call: Node<'_>) -> Option<Node<'_>> {
+    let field = match call.kind() {
+        "method_invocation" => "name",
+        "object_creation_expression" => "type",
+        "call_expression" | "call" => "function",
+        "new_expression" => "constructor",
+        "macro_invocation" => "macro",
+        _ => return None,
+    };
+    let mut target = call.child_by_field_name(field)?;
+    loop {
+        target = match target.kind() {
+            "member_expression" => target.child_by_field_name("property")?,
+            "selector_expression" | "field_expression" => target.child_by_field_name("field")?,
+            "attribute" => target.child_by_field_name("attribute")?,
+            "scoped_identifier" | "scoped_type_identifier" => target
+                .child_by_field_name("name")
+                .or_else(|| target.named_child(target.named_child_count().checked_sub(1)?))?,
+            "generic_function" => target.child_by_field_name("function")?,
+            "generic_type" | "parenthesized_expression" | "non_null_expression" => {
+                target.named_child(0)?
+            }
+            "identifier"
+            | "type_identifier"
+            | "field_identifier"
+            | "property_identifier"
+            | "private_property_identifier" => return Some(target),
+            _ => return None,
+        };
     }
 }
 
@@ -315,22 +404,6 @@ fn is_comment_or_string_kind(kind: &str) -> bool {
             | "character_literal"
             | "rune_literal"
     )
-}
-
-fn is_call_node_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "method_invocation"
-            | "object_creation_expression"
-            | "call_expression"
-            | "call"
-            | "new_expression"
-            | "macro_invocation"
-    )
-}
-
-fn is_argument_list_kind(kind: &str) -> bool {
-    matches!(kind, "argument_list" | "arguments")
 }
 
 /// Find the most specific AST symbols overlapping the 1-based inclusive line range `[start_line..=end_line]`.
@@ -355,17 +428,15 @@ fn collect_overlapping(
     out: &mut Vec<String>,
 ) {
     for sym in symbols {
-        if sym.end_line < start_line || sym.start_line > end_line {
-            continue;
-        }
+        // Rust impl methods are logical children outside their owner's span.
         let mut child_matches = Vec::new();
         if !sym.children.is_empty() {
             collect_overlapping(&sym.children, start_line, end_line, &mut child_matches);
         }
-        if child_matches.is_empty() {
-            out.push(sym.qualified_name.clone());
-        } else {
+        if !child_matches.is_empty() {
             out.extend(child_matches);
+        } else if sym.end_line >= start_line && sym.start_line <= end_line {
+            out.push(sym.qualified_name.clone());
         }
     }
 }
@@ -433,4 +504,68 @@ pub fn import_matches_token(import_stmt: &str, token: &str) -> bool {
 
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cold_filtered_scan_builds_outline_and_counts_lines_in_one_parse() {
+        let cache = SymbolCache::new(1);
+        let query = UsageQuery {
+            regex: &Regex::new("pay").unwrap(),
+            is_regex: false,
+            scope: UsageScopeFilter::CodeOnly,
+            limit: 1,
+        };
+        let source = "fn run(){\n pay(); pay();\n pay();\n}";
+        let before = outline::PARSES.get();
+        let lines = query.scan(&cache, "abc", "a.rs", source).unwrap();
+        assert_eq!(outline::PARSES.get() - before, 1);
+        assert_eq!(lines.total, 2);
+        assert_eq!(lines.lines, [2]);
+        assert_eq!(cache.get("abc", "a.rs").unwrap().symbols[0].name, "run");
+        assert_eq!(
+            lines.render("a.rs", source, 1, 1)[0].snippet,
+            format_numbered_lines(source, 1, 3)
+        );
+    }
+
+    #[test]
+    fn only_terminal_callees_match_across_grammars() {
+        let cache = SymbolCache::new(32);
+        let query = UsageQuery {
+            regex: &Regex::new("charge").unwrap(),
+            is_regex: false,
+            scope: UsageScopeFilter::CallSitesOnly,
+            limit: 3,
+        };
+        for (path, source) in [
+            ("a.java", "class C { void f(){ obj.charge(); } }"),
+            ("a.go", "package p\nfunc f(){ obj.charge() }"),
+            ("a.rs", "fn f(){ obj.charge(); }"),
+            ("a.ts", "obj.charge<T>()"),
+            ("a.tsx", "obj.charge()"),
+            ("a.js", "obj.charge()"),
+            ("a.py", "obj.charge()"),
+            ("b.rs", "fn f(){ module::charge!(); }"),
+        ] {
+            assert_eq!(
+                query
+                    .scan(&cache, path, path, source)
+                    .unwrap_or_else(|| panic!("{path}"))
+                    .total,
+                1
+            );
+        }
+        assert!(query.scan(&cache, "txt", "a.txt", "charge()").is_none());
+        let source = "charge.other()\r\nother(charge)\r\nrecharge()\r\nrun(charge()); charge()\r\n// charge()\r\n`x ${charge()}`";
+        let hits = query.scan(&cache, "calls", "a.js", source).unwrap();
+        assert_eq!(hits.lines, [4, 6]);
+        assert_eq!(
+            hits.render("a.js", source, 0, 1)[0].snippet,
+            " 4 | run(charge()); charge()"
+        );
+    }
 }
