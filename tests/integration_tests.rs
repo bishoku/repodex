@@ -1119,7 +1119,40 @@ async fn test_stateless_mcp_streamable_http_2026_07_28() {
     let (st_del, _, _) = send_json(&app, "DELETE", "/mcp", None, None).await;
     assert_eq!(st_del, StatusCode::METHOD_NOT_ALLOWED);
 
-    // 1. initialize -> protocolVersion 2026-07-28 + MCP-Protocol-Version header
+    // 1a. Modern 2026-07-28 `server/discover` -> advertises 2026-07-28 + serverInfo + capabilities
+    let (st, hdrs, discover_res) = send_json(
+        &app,
+        "POST",
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": "discover-1",
+            "method": "server/discover",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientInfo": { "name": "mcp-inspector", "version": "1.0.0" },
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hdrs.get("mcp-protocol-version").unwrap(), "2026-07-28");
+    assert_eq!(discover_res["result"]["resultType"], "complete");
+    assert!(discover_res["result"]["supportedVersions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "2026-07-28"));
+    assert_eq!(
+        discover_res["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "repodex"
+    );
+
+    // 1b. Legacy `initialize` negotiates requested protocol version (e.g. 2025-11-25)
     let (st, hdrs, init_res) = send_json(
         &app,
         "POST",
@@ -1129,7 +1162,7 @@ async fn test_stateless_mcp_streamable_http_2026_07_28() {
             "id": 1,
             "method": "initialize",
             "params": {
-                "protocolVersion": "2026-07-28",
+                "protocolVersion": "2025-11-25",
                 "capabilities": {},
                 "clientInfo": { "name": "test-client", "version": "1.0.0" }
             }
@@ -1138,8 +1171,8 @@ async fn test_stateless_mcp_streamable_http_2026_07_28() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(hdrs.get("mcp-protocol-version").unwrap(), "2026-07-28");
-    assert_eq!(init_res["result"]["protocolVersion"], "2026-07-28");
+    assert_eq!(hdrs.get("mcp-protocol-version").unwrap(), "2025-11-25");
+    assert_eq!(init_res["result"]["protocolVersion"], "2025-11-25");
     assert_eq!(init_res["result"]["serverInfo"]["name"], "repodex");
 
     // 2. notifications/initialized -> 202 Accepted

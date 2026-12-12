@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::http::{header, HeaderName, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
@@ -15,8 +15,23 @@ use crate::models::{
     SymbolSearchRequest, TreeRequest, UsageSearchRequest,
 };
 
-/// Stateless modern MCP Streamable HTTP protocol version.
+/// Latest stateless modern MCP Streamable HTTP protocol version.
 pub const MCP_PROTOCOL_VERSION: &str = "2026-07-28";
+
+/// Legacy `initialize`-based MCP protocol versions supported for backward compatibility.
+const SUPPORTED_LEGACY_VERSIONS: &[&str] =
+    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// All MCP protocol versions advertised by `server/discover`.
+const SUPPORTED_ALL_VERSIONS: &[&str] = &[
+    MCP_PROTOCOL_VERSION,
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+
+const SERVER_INSTRUCTIONS: &str = "Stateless Git & Tree-sitter code intelligence server. Always pass the returned `resolved_commit` SHA as `git_ref` in follow-up calls for deterministic, zero-fetch reads. Use `get_file_outline` before `read_code_segment` or `read_code_batch` to minimize token usage.";
 
 const HEADER_MCP_PROTOCOL_VERSION: HeaderName = HeaderName::from_static("mcp-protocol-version");
 
@@ -30,35 +45,58 @@ struct JsonRpcRequest {
     params: Option<Value>,
 }
 
-/// Stateless Streamable HTTP `POST /mcp` handler (MCP protocol `2026-07-28`).
-/// Supports single JSON-RPC 2.0 requests, notifications (`202 Accepted`), and JSON-RPC batch arrays.
-pub async fn mcp_post(State(state): State<Arc<AppState>>, Json(payload): Json<Value>) -> Response {
+/// Stateless Streamable HTTP `POST /mcp` handler supporting modern MCP `2026-07-28` (`server/discover`)
+/// as well as backward-compatible `initialize` version negotiation (`2025-11-25`, `2025-06-18`, `2025-03-26`).
+pub async fn mcp_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    let header_version = headers
+        .get(HEADER_MCP_PROTOCOL_VERSION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| SUPPORTED_ALL_VERSIONS.contains(v))
+        .unwrap_or(MCP_PROTOCOL_VERSION)
+        .to_string();
+
     match payload {
         Value::Array(items) => {
             if items.is_empty() {
                 return mcp_json_response(
                     StatusCode::BAD_REQUEST,
+                    &header_version,
                     jsonrpc_error(Value::Null, -32600, "Invalid Request: empty batch array."),
                 );
             }
             let mut responses = Vec::new();
+            let mut effective_version = header_version;
             for item in items {
-                if let Some(resp) = handle_single_message(&state, item).await {
+                let (resp_opt, negotiated) = handle_single_message(&state, item).await;
+                if let Some(v) = negotiated {
+                    effective_version = v;
+                }
+                if let Some(resp) = resp_opt {
                     responses.push(resp);
                 }
             }
             if responses.is_empty() {
-                mcp_empty_response(StatusCode::ACCEPTED)
+                mcp_empty_response(StatusCode::ACCEPTED, &effective_version)
             } else {
-                mcp_json_response(StatusCode::OK, Value::Array(responses))
+                mcp_json_response(StatusCode::OK, &effective_version, Value::Array(responses))
             }
         }
-        Value::Object(_) => match handle_single_message(&state, payload).await {
-            Some(resp) => mcp_json_response(StatusCode::OK, resp),
-            None => mcp_empty_response(StatusCode::ACCEPTED),
-        },
+        Value::Object(_) => {
+            let (resp_opt, negotiated) = handle_single_message(&state, payload).await;
+            let effective_version = negotiated.unwrap_or(header_version);
+            match resp_opt {
+                Some(resp) => mcp_json_response(StatusCode::OK, &effective_version, resp),
+                None => mcp_empty_response(StatusCode::ACCEPTED, &effective_version),
+            }
+        }
         _ => mcp_json_response(
             StatusCode::BAD_REQUEST,
+            &header_version,
             jsonrpc_error(Value::Null, -32600, "Invalid JSON-RPC 2.0 payload."),
         ),
     }
@@ -76,73 +114,143 @@ pub async fn mcp_method_not_allowed() -> Response {
     resp
 }
 
-fn mcp_json_response(status: StatusCode, body: Value) -> Response {
+fn mcp_json_response(status: StatusCode, protocol_version: &str, body: Value) -> Response {
     let mut resp = (status, Json(body)).into_response();
-    resp.headers_mut().insert(
-        HEADER_MCP_PROTOCOL_VERSION,
-        HeaderValue::from_static(MCP_PROTOCOL_VERSION),
-    );
+    if let Ok(val) = HeaderValue::from_str(protocol_version) {
+        resp.headers_mut().insert(HEADER_MCP_PROTOCOL_VERSION, val);
+    }
     resp
 }
 
-fn mcp_empty_response(status: StatusCode) -> Response {
+fn mcp_empty_response(status: StatusCode, protocol_version: &str) -> Response {
     let mut resp = status.into_response();
-    resp.headers_mut().insert(
-        HEADER_MCP_PROTOCOL_VERSION,
-        HeaderValue::from_static(MCP_PROTOCOL_VERSION),
-    );
+    if let Ok(val) = HeaderValue::from_str(protocol_version) {
+        resp.headers_mut().insert(HEADER_MCP_PROTOCOL_VERSION, val);
+    }
     resp
 }
 
-async fn handle_single_message(state: &AppState, raw: Value) -> Option<Value> {
+async fn handle_single_message(state: &AppState, raw: Value) -> (Option<Value>, Option<String>) {
     let req: JsonRpcRequest = match serde_json::from_value(raw) {
         Ok(r) => r,
         Err(e) => {
-            return Some(jsonrpc_error(
-                Value::Null,
-                -32600,
-                &format!("Invalid JSON-RPC 2.0 request: {e}"),
-            ));
+            return (
+                Some(jsonrpc_error(
+                    Value::Null,
+                    -32600,
+                    &format!("Invalid JSON-RPC 2.0 request: {e}"),
+                )),
+                None,
+            );
         }
     };
 
     if req.jsonrpc != "2.0" {
-        return req.id.map(|id| {
-            jsonrpc_error(
-                id,
-                -32600,
-                "Invalid Request: 'jsonrpc' field must be '2.0'.",
-            )
-        });
+        return (
+            req.id.map(|id| {
+                jsonrpc_error(
+                    id,
+                    -32600,
+                    "Invalid Request: 'jsonrpc' field must be '2.0'.",
+                )
+            }),
+            None,
+        );
     }
 
     // Notifications (no `id`) must not return a JSON-RPC response body.
-    let id = req.id?;
-
-    let response = match req.method.as_str() {
-        "initialize" => jsonrpc_ok(
-            id,
-            json!({
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": {
-                        "listChanged": false
-                    }
-                },
-                "serverInfo": {
-                    "name": "repodex",
-                    "version": env!("CARGO_PKG_VERSION")
-                },
-                "instructions": "Stateless Git & Tree-sitter code intelligence server. Always pass the returned `resolved_commit` SHA as `git_ref` in follow-up calls for deterministic, zero-fetch reads. Use `get_file_outline` before `read_code_segment` or `read_code_batch` to minimize token usage."
-            }),
-        ),
-        "ping" => jsonrpc_ok(id, json!({})),
-        "tools/list" => jsonrpc_ok(id, json!({ "tools": mcp_tool_definitions() })),
-        "tools/call" => handle_tool_call(state, id, req.params).await,
-        other => jsonrpc_error(id, -32601, &format!("Method not found: '{other}'")),
+    let Some(id) = req.id else {
+        return (None, None);
     };
 
-    Some(response)
+    // Extract optional `_meta["io.modelcontextprotocol/protocolVersion"]` from stateless requests.
+    let meta_version = req
+        .params
+        .as_ref()
+        .and_then(|p| p.get("_meta"))
+        .and_then(|m| m.get("io.modelcontextprotocol/protocolVersion"))
+        .and_then(Value::as_str)
+        .filter(|v| SUPPORTED_ALL_VERSIONS.contains(v))
+        .map(str::to_string);
+
+    match req.method.as_str() {
+        // Modern stateless MCP 2026-07-28 discovery method (mandatory for 2026-07-28 servers).
+        "server/discover" => (
+            Some(jsonrpc_ok(
+                id,
+                json!({
+                    "resultType": "complete",
+                    "supportedVersions": SUPPORTED_ALL_VERSIONS,
+                    "capabilities": {
+                        "tools": {
+                            "listChanged": false
+                        }
+                    },
+                    "_meta": {
+                        "io.modelcontextprotocol/serverInfo": {
+                            "name": "repodex",
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
+                    },
+                    "instructions": SERVER_INSTRUCTIONS,
+                    "ttlMs": 3600000,
+                    "cacheScope": "public"
+                }),
+            )),
+            Some(MCP_PROTOCOL_VERSION.to_string()),
+        ),
+        // Backward-compatible legacy `initialize` handshake with protocol version negotiation.
+        "initialize" => {
+            let requested = req
+                .params
+                .as_ref()
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(Value::as_str);
+
+            let negotiated = match requested {
+                Some(v) if SUPPORTED_ALL_VERSIONS.contains(&v) => v,
+                // Fall back to latest legacy initialize-era version so older clients do not fail.
+                _ => SUPPORTED_LEGACY_VERSIONS[0],
+            };
+
+            (
+                Some(jsonrpc_ok(
+                    id,
+                    json!({
+                        "protocolVersion": negotiated,
+                        "capabilities": {
+                            "tools": {
+                                "listChanged": false
+                            }
+                        },
+                        "serverInfo": {
+                            "name": "repodex",
+                            "version": env!("CARGO_PKG_VERSION")
+                        },
+                        "instructions": SERVER_INSTRUCTIONS
+                    }),
+                )),
+                Some(negotiated.to_string()),
+            )
+        }
+        "ping" => (Some(jsonrpc_ok(id, json!({}))), meta_version),
+        "tools/list" => (
+            Some(jsonrpc_ok(id, json!({ "tools": mcp_tool_definitions() }))),
+            meta_version,
+        ),
+        "tools/call" => (
+            Some(handle_tool_call(state, id, req.params).await),
+            meta_version,
+        ),
+        other => (
+            Some(jsonrpc_error(
+                id,
+                -32601,
+                &format!("Method not found: '{other}'"),
+            )),
+            meta_version,
+        ),
+    }
 }
 
 async fn handle_tool_call(state: &AppState, id: Value, params: Option<Value>) -> Value {
