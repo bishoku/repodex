@@ -56,6 +56,27 @@ pub struct ResolvedDiffRepos {
     _read_guard: OwnedRwLockReadGuard<()>,
 }
 
+impl ResolvedRepo {
+    pub(crate) async fn into_diff(
+        self,
+        base: String,
+        use_merge_base: bool,
+    ) -> AppResult<ResolvedDiffRepos> {
+        let base_commit = if use_merge_base {
+            ops::merge_base(&self.repo_path, &base, &self.resolved_commit).await?
+        } else {
+            base
+        };
+        Ok(ResolvedDiffRepos {
+            repo_path: self.repo_path,
+            remote_url: self.remote_url,
+            base_commit,
+            head_commit: self.resolved_commit,
+            _read_guard: self._read_guard,
+        })
+    }
+}
+
 /// Manages the bare-repository disk pool, lazy cloning, singleflight fetches, and LRU eviction.
 pub struct RepoManager {
     config: Arc<Config>,
@@ -180,6 +201,14 @@ impl RepoManager {
     /// Ensure the bare repository is present and synced (respecting `SYNC_TTL_SECONDS` and singleflight),
     /// update `last_accessed_at`, and resolve `target.git_ref` to a 40-character commit SHA.
     pub async fn ensure_repo_and_resolve(&self, target: &RepoTarget) -> AppResult<ResolvedRepo> {
+        self.resolve_target(target, None).await
+    }
+
+    async fn resolve_target(
+        &self,
+        target: &RepoTarget,
+        fallback: Option<&str>,
+    ) -> AppResult<ResolvedRepo> {
         target.validate()?;
 
         let key = RepoKey::new(&target.project_key, &target.repo_slug);
@@ -281,6 +310,7 @@ impl RepoManager {
                 &remote_url,
                 target.git_ref.as_deref(),
                 just_cloned,
+                fallback,
             )
             .await?;
 
@@ -300,6 +330,7 @@ impl RepoManager {
         remote_url: &str,
         git_ref: Option<&str>,
         just_cloned: bool,
+        fallback: Option<&str>,
     ) -> AppResult<String> {
         let raw_ref = git_ref.map(str::trim).filter(|s| !s.is_empty());
 
@@ -355,7 +386,18 @@ impl RepoManager {
         }
 
         // Execute upstream fetch.
-        ops::fetch_refspec(&self.config, repo_path, remote_url, &upstream_refspec).await?;
+        if let Err(error) =
+            ops::fetch_refspec(&self.config, repo_path, remote_url, &upstream_refspec).await
+        {
+            // Some servers only advertise named refs. Fetch the ref under the
+            // same lock, then verify the original SHA below even if it moved.
+            let Some(named) = fallback.filter(|_| raw_ref.is_some_and(ops::is_full_sha)) else {
+                return Err(error);
+            };
+            crate::models::validate_git_ref(named)?;
+            let (_, spec, _) = build_ref_resolution_plan(Some(named))?;
+            ops::fetch_refspec(&self.config, repo_path, remote_url, &spec).await?;
+        }
 
         // Refresh disk usage and sync timestamp.
         let new_size = tokio::task::spawn_blocking({
@@ -605,9 +647,38 @@ impl RepoManager {
         .await
     }
 
-    /// Ensure the bare repository is present and resolve both `base_ref` and `head_ref`
-    /// under a single read lock for diff operations.
-    /// When `use_merge_base` is true (e.g. PR diffs), narrows `base_commit` to `git merge-base`.
+    /// Resolve both sides of an automatic PR comparison from one REST response.
+    pub(crate) async fn resolve_pr_snapshot(
+        &self,
+        target: &RepoTarget,
+        pr: &crate::models::GetPullRequestResponse,
+    ) -> AppResult<(ResolvedRepo, String)> {
+        if !ops::is_full_sha(&pr.from_commit) || !ops::is_full_sha(&pr.to_commit) {
+            return Err(AppError::UpstreamGitError {
+                message: "Bitbucket did not return both PR commit SHAs.".into(),
+                suggestion: Some("Retry after refreshing the pull request.".into()),
+            });
+        }
+        let mut pinned = target.clone();
+        pinned.git_ref = Some(pr.from_commit.clone());
+        let head = self
+            .resolve_target(&pinned, target.git_ref.as_deref())
+            .await?;
+        let key = RepoKey::new(&target.project_key, &target.repo_slug);
+        let branch = (!pr.to_branch.is_empty()).then(|| format!("refs/heads/{}", pr.to_branch));
+        let base = self
+            .resolve_git_ref(
+                &key,
+                &head.repo_path,
+                &head.remote_url,
+                Some(&pr.to_commit),
+                false,
+                branch.as_deref(),
+            )
+            .await?;
+        Ok((head, base))
+    }
+
     pub async fn ensure_repo_and_resolve_pair(
         &self,
         project_key: &str,
@@ -616,50 +687,27 @@ impl RepoManager {
         head_ref: &str,
         use_merge_base: bool,
     ) -> AppResult<ResolvedDiffRepos> {
-        let base_target = RepoTarget {
-            project_key: project_key.to_string(),
-            repo_slug: repo_slug.to_string(),
-            git_ref: base_ref.map(str::to_string),
+        let target = RepoTarget {
+            project_key: project_key.to_owned(),
+            repo_slug: repo_slug.to_owned(),
+            git_ref: Some(head_ref.to_owned()),
         };
-        let head_target = RepoTarget {
-            project_key: project_key.to_string(),
-            repo_slug: repo_slug.to_string(),
-            git_ref: Some(head_ref.to_string()),
-        };
-        base_target.validate()?;
-        head_target.validate()?;
-
-        let resolved_base = self.ensure_repo_and_resolve(&base_target).await?;
+        if let Some(base) = base_ref {
+            crate::models::validate_git_ref(base)?;
+        }
+        let head = self.ensure_repo_and_resolve(&target).await?;
         let key = RepoKey::new(project_key, repo_slug);
-        let head_commit = self
+        let base = self
             .resolve_git_ref(
                 &key,
-                &resolved_base.repo_path,
-                &resolved_base.remote_url,
-                Some(head_ref),
+                &head.repo_path,
+                &head.remote_url,
+                base_ref,
                 false,
+                None,
             )
             .await?;
-
-        let effective_base = if use_merge_base {
-            ops::merge_base(
-                &resolved_base.repo_path,
-                &resolved_base.resolved_commit,
-                &head_commit,
-            )
-            .await
-            .unwrap_or(resolved_base.resolved_commit)
-        } else {
-            resolved_base.resolved_commit
-        };
-
-        Ok(ResolvedDiffRepos {
-            repo_path: resolved_base.repo_path,
-            remote_url: resolved_base.remote_url,
-            base_commit: effective_base,
-            head_commit,
-            _read_guard: resolved_base._read_guard,
-        })
+        head.into_diff(base, use_merge_base).await
     }
 
     /// Resolve a single commit SHA and its first parent (`<sha>^`) for single-commit diffs.
@@ -712,6 +760,7 @@ impl RepoManager {
             &resolved.remote_url,
             Some(git_ref),
             false,
+            None,
         )
         .await
     }
