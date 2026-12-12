@@ -1,0 +1,29 @@
+# Kubernetes & OpenShift Deployment Manifests
+
+These manifests are designed to run out of the box on both standard **Kubernetes** and **OpenShift** (`restricted-v2` Security Context Constraint).
+
+## Files
+
+- `configmap.yaml` — Non-secret runtime configuration (`GIT_BASE_URL`, disk budget, sync TTL, etc.).
+- `secret.example.yaml` — Template for `GIT_AUTH_TOKEN` and optional `API_AUTH_TOKEN`.
+- `deployment.yaml` — Stateless `Deployment` with `readOnlyRootFilesystem: true`, `runAsNonRoot: true`, `capabilities.drop: ["ALL"]`, `emptyDir` cache volume, and `/healthz` probes (no hardcoded `runAsUser` so OpenShift's arbitrary UID assignment works cleanly).
+- `service.yaml` — Internal `ClusterIP` service on port `8080`.
+- `route.yaml` — Optional OpenShift `Route` with edge TLS termination.
+
+## Quick Deploy
+
+```bash
+# 1. Edit configmap.yaml with your GIT_BASE_URL (e.g. Bitbucket DC URL)
+# 2. Create the secret (do not commit real tokens!)
+oc create secret generic repodex-secrets \
+  --from-literal=GIT_AUTH_TOKEN="your-readonly-pat" \
+  --from-literal=API_AUTH_TOKEN="optional-api-bearer-token"
+
+# 3. Apply manifests (replace `oc` with `kubectl` on vanilla Kubernetes)
+oc apply -f deploy/configmap.yaml
+oc apply -f deploy/deployment.yaml
+oc apply -f deploy/service.yaml
+
+# 4. (Optional, OpenShift only) Expose externally via TLS Route
+oc apply -f deploy/route.yaml
+```

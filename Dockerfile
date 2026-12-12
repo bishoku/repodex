@@ -21,7 +21,8 @@ RUN apt-get update \
 
 RUN useradd --uid 10001 --create-home --shell /usr/sbin/nologin repodex \
     && mkdir -p /data/repos \
-    && chown -R repodex:repodex /data
+    && chown -R repodex:0 /data \
+    && chmod -R g=u /data
 
 COPY --from=builder /build/target/release/repodex /usr/local/bin/repodex
 

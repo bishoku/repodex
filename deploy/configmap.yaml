@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: repodex-config
+  labels:
+    app.kubernetes.io/name: repodex
+    app.kubernetes.io/component: api
+data:
+  REPODEX_HOST: "0.0.0.0"
+  REPODEX_PORT: "8080"
+  GIT_BASE_URL: "https://git.example.com"
+  GIT_URL_TEMPLATE: "{base_url}/scm/{project}/{repo}.git"
+  GIT_AUTH_SCHEME: "bearer"
+  DATA_DIR: "/data/repos"
+  MAX_DISK_BUDGET_BYTES: "5368709120"
+  IDLE_EVICTION_SECONDS: "1800"
+  SYNC_TTL_SECONDS: "60"
+  MAX_FILE_BYTES: "524288"
+  SYMBOL_CACHE_MAX_ENTRIES: "20000"
+  LOG_FORMAT: "json"
+  RUST_LOG: "repodex=info,tower_http=info"

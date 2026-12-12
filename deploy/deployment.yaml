@@ -1,0 +1,102 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: repodex
+  labels:
+    app.kubernetes.io/name: repodex
+    app.kubernetes.io/component: api
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: repodex
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: repodex
+        app.kubernetes.io/component: api
+    spec:
+      # OpenShift `restricted-v2` SCC compatible:
+      # Do NOT set a hardcoded `runAsUser` or `fsGroup`; OpenShift assigns an arbitrary UID from the namespace range.
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: repodex
+          # Pin to a specific release tag in production (e.g. bishoku/repodex:v0.1.0)
+          image: docker.io/bishoku/repodex:v0.1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: repodex-config
+            - secretRef:
+                name: repodex-secrets
+                optional: true
+          # Uncomment to use a custom corporate CA bundle for Bitbucket DC / internal Git servers:
+          # env:
+          #   - name: GIT_SSL_CAINFO
+          #     value: /etc/ssl/custom/ca-bundle.crt
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "2000m"
+              memory: "1Gi"
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 12
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - name: repo-cache
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+            # Uncomment when mounting a custom enterprise CA bundle:
+            # - name: custom-ca
+            #   mountPath: /etc/ssl/custom
+            #   readOnly: true
+      volumes:
+        # Ephemeral cache disk (recommended for stateless repodex; sizeLimit >= MAX_DISK_BUDGET_BYTES + headroom).
+        # Swap with a PersistentVolumeClaim if you want the bare repo cache to survive pod restarts.
+        - name: repo-cache
+          emptyDir:
+            sizeLimit: 6Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        # - name: custom-ca
+        #   configMap:
+        #     name: corporate-ca-bundle

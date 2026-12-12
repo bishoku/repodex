@@ -1,0 +1,19 @@
+# Optional OpenShift Route (apply only on OpenShift clusters)
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: repodex
+  labels:
+    app.kubernetes.io/name: repodex
+    app.kubernetes.io/component: api
+spec:
+  to:
+    kind: Service
+    name: repodex
+    weight: 100
+  port:
+    targetPort: http
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+  wildcardPolicy: None
