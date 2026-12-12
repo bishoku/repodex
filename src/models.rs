@@ -269,9 +269,35 @@ pub enum SymbolKind {
     Constant,
 }
 
-/// Hierarchical AST symbol declaration extracted via Tree-sitter (with function/method bodies stripped).
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+/// Internal hierarchical AST symbol declaration extracted via Tree-sitter (with function/method bodies stripped).
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SymbolNode {
+    /// Unqualified symbol name (e.g. `"createOrder"`).
+    pub name: String,
+    /// Fully qualified symbol name within the file (e.g. `"OrderService.createOrder"`).
+    pub qualified_name: String,
+    /// Structural symbol kind.
+    pub kind: SymbolKind,
+    /// Compact declaration signature without the implementation body.
+    pub signature: String,
+    /// Annotations, attributes, or decorators attached to this symbol (e.g. `@Transactional`, `#[derive(Debug)]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations: Vec<String>,
+    /// Leading documentation comment or docstring, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_comment: Option<String>,
+    /// 1-based inclusive start line in the source file.
+    pub start_line: usize,
+    /// 1-based inclusive end line in the source file.
+    pub end_line: usize,
+    /// Nested child symbols (e.g. methods and fields inside a class, struct, or impl block).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<SymbolNode>,
+}
+
+/// A non-recursive member symbol (method, field, constant, or nested inner member) inside an `OutlineSymbol`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct OutlineMember {
     /// Unqualified symbol name (e.g. `"createOrder"`).
     #[schema(example = "createOrder")]
     pub name: String,
@@ -283,7 +309,7 @@ pub struct SymbolNode {
     /// Compact declaration signature without the implementation body.
     #[schema(example = "public Order createOrder(OrderRequest req)")]
     pub signature: String,
-    /// Annotations, attributes, or decorators attached to this symbol (e.g. `@Transactional`, `#[derive(Debug)]`).
+    /// Annotations, attributes, or decorators attached to this symbol.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub annotations: Vec<String>,
     /// Leading documentation comment or docstring, if present.
@@ -295,10 +321,75 @@ pub struct SymbolNode {
     /// 1-based inclusive end line in the source file.
     #[schema(example = 58)]
     pub end_line: usize,
-    /// Nested child symbols (e.g. methods and fields inside a class, struct, or impl block).
+}
+
+/// Top-level AST symbol declaration returned by `POST /v1/code/outline` (non-recursive OpenAPI schema).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct OutlineSymbol {
+    /// Unqualified symbol name (e.g. `"OrderService"`).
+    #[schema(example = "OrderService")]
+    pub name: String,
+    /// Fully qualified symbol name within the file (e.g. `"OrderService"`).
+    #[schema(example = "OrderService")]
+    pub qualified_name: String,
+    /// Structural symbol kind.
+    pub kind: SymbolKind,
+    /// Compact declaration signature without the implementation body.
+    #[schema(example = "public class OrderService")]
+    pub signature: String,
+    /// Annotations, attributes, or decorators attached to this symbol.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schema(no_recursion)]
-    pub children: Vec<SymbolNode>,
+    pub annotations: Vec<String>,
+    /// Leading documentation comment or docstring, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_comment: Option<String>,
+    /// 1-based inclusive start line in the source file.
+    #[schema(example = 10)]
+    pub start_line: usize,
+    /// 1-based inclusive end line in the source file.
+    #[schema(example = 120)]
+    pub end_line: usize,
+    /// Member symbols (methods, fields, constants, and flattened inner members) declared inside this symbol.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<OutlineMember>,
+}
+
+impl OutlineSymbol {
+    /// Convert a recursive `SymbolNode` into an acyclic `OutlineSymbol`, flattening any 3rd-level
+    /// nested symbols into `children` while preserving their full `qualified_name`.
+    pub fn from_node(node: &SymbolNode) -> Self {
+        let mut children = Vec::new();
+        collect_outline_members(&node.children, &mut children);
+        Self {
+            name: node.name.clone(),
+            qualified_name: node.qualified_name.clone(),
+            kind: node.kind,
+            signature: node.signature.clone(),
+            annotations: node.annotations.clone(),
+            doc_comment: node.doc_comment.clone(),
+            start_line: node.start_line,
+            end_line: node.end_line,
+            children,
+        }
+    }
+}
+
+fn collect_outline_members(nodes: &[SymbolNode], out: &mut Vec<OutlineMember>) {
+    for n in nodes {
+        out.push(OutlineMember {
+            name: n.name.clone(),
+            qualified_name: n.qualified_name.clone(),
+            kind: n.kind,
+            signature: n.signature.clone(),
+            annotations: n.annotations.clone(),
+            doc_comment: n.doc_comment.clone(),
+            start_line: n.start_line,
+            end_line: n.end_line,
+        });
+        if !n.children.is_empty() {
+            collect_outline_members(&n.children, out);
+        }
+    }
 }
 
 /// Response payload for `POST /v1/code/outline`.
@@ -318,8 +409,8 @@ pub struct OutlineResponse {
     pub total_lines: usize,
     /// Top-level import/use/package statements found in the file.
     pub imports: Vec<String>,
-    /// Hierarchical AST symbols declared in the file.
-    pub symbols: Vec<SymbolNode>,
+    /// AST symbols declared in the file (acyclic 2-level hierarchy).
+    pub symbols: Vec<OutlineSymbol>,
 }
 
 // ============================================================================

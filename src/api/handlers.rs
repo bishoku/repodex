@@ -18,9 +18,10 @@ use crate::git::ops;
 use crate::models::{
     validate_repo_path, DependentFile, DependentsRequest, DependentsResponse, DiffFileEntry,
     DiffFileStatus, DiffHunk, DiffRequest, DiffResponse, HealthResponse, HistoryRequest,
-    HistoryResponse, OutlineRequest, OutlineResponse, ReadBatchItemResult, ReadBatchRequest,
-    ReadBatchResponse, ReadRequest, ReadResponse, StatusResponse, SymbolMatch, SymbolSearchRequest,
-    SymbolSearchResponse, TreeRequest, TreeResponse, UsageSearchRequest, UsageSearchResponse,
+    HistoryResponse, OutlineRequest, OutlineResponse, OutlineSymbol, ReadBatchItemResult,
+    ReadBatchRequest, ReadBatchResponse, ReadRequest, ReadResponse, StatusResponse, SymbolMatch,
+    SymbolSearchRequest, SymbolSearchResponse, TreeRequest, TreeResponse, UsageSearchRequest,
+    UsageSearchResponse,
 };
 
 const MAX_READ_LINES: usize = 400;
@@ -238,7 +239,7 @@ pub async fn exec_file_outline(
         language: index.language.clone(),
         total_lines: index.total_lines,
         imports: index.imports.clone(),
-        symbols: index.symbols.clone(),
+        symbols: index.symbols.iter().map(OutlineSymbol::from_node).collect(),
     })
 }
 

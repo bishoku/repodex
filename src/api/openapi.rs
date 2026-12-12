@@ -5,18 +5,18 @@ use crate::error::ErrorResponse;
 use crate::models::{
     CachedRepoStatus, CommitHistoryEntry, DependentFile, DependentsRequest, DependentsResponse,
     DiffFileEntry, DiffFileStatus, DiffHunk, DiffRequest, DiffResponse, HealthResponse,
-    HistoryRequest, HistoryResponse, MatchMode, OutlineRequest, OutlineResponse, ReadBatchItem,
-    ReadBatchItemResult, ReadBatchRequest, ReadBatchResponse, ReadRequest, ReadResponse,
-    RepoTarget, StatusResponse, SymbolKind, SymbolMatch, SymbolNode, SymbolSearchRequest,
-    SymbolSearchResponse, TreeRequest, TreeResponse, UsageMatch, UsageScopeFilter,
-    UsageSearchRequest, UsageSearchResponse,
+    HistoryRequest, HistoryResponse, MatchMode, OutlineMember, OutlineRequest, OutlineResponse,
+    OutlineSymbol, ReadBatchItem, ReadBatchItemResult, ReadBatchRequest, ReadBatchResponse,
+    ReadRequest, ReadResponse, RepoTarget, StatusResponse, SymbolKind, SymbolMatch,
+    SymbolSearchRequest, SymbolSearchResponse, TreeRequest, TreeResponse, UsageMatch,
+    UsageScopeFilter, UsageSearchRequest, UsageSearchResponse,
 };
 
 #[derive(OpenApi)]
 #[openapi(
     info(
         title = "repodex — Stateless Git & Tree-sitter Code Intelligence API",
-        version = "0.1.3",
+        version = "0.1.4",
         description = "Lightweight, stateless REST & MCP (Streamable HTTP 2026-07-28) API providing structural code reading, batched reads, Tree-sitter AST symbol outlines, AST-aware diffs, symbol commit history, reverse-import dependents, symbol search, and git-grep-accelerated AST usage discovery over bare Git repositories.",
         license(name = "MIT", identifier = "MIT")
     ),
@@ -44,7 +44,8 @@ use crate::models::{
             OutlineRequest,
             OutlineResponse,
             SymbolKind,
-            SymbolNode,
+            OutlineSymbol,
+            OutlineMember,
             ReadRequest,
             ReadResponse,
             ReadBatchItem,

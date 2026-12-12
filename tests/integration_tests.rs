@@ -936,6 +936,52 @@ async fn test_openapi_31_healthz_auth_and_validation() {
         }
     }
 
+    // Verify ZERO recursive $ref cycles across all OpenAPI component schemas
+    fn assert_acyclic(
+        name: &str,
+        schemas: &serde_json::Map<String, Value>,
+        stack: &mut Vec<String>,
+    ) {
+        assert!(
+            !stack.iter().any(|s| s == name),
+            "Recursive OpenAPI schema cycle detected: {:?} -> {name}",
+            stack
+        );
+        stack.push(name.to_string());
+        if let Some(schema) = schemas.get(name) {
+            let mut refs = Vec::new();
+            collect_refs(schema, &mut refs);
+            for target in refs {
+                assert_acyclic(&target, schemas, stack);
+            }
+        }
+        stack.pop();
+    }
+    fn collect_refs(val: &Value, out: &mut Vec<String>) {
+        match val {
+            Value::Object(map) => {
+                if let Some(r) = map.get("$ref").and_then(Value::as_str) {
+                    if let Some(name) = r.strip_prefix("#/components/schemas/") {
+                        out.push(name.to_string());
+                    }
+                }
+                for v in map.values() {
+                    collect_refs(v, out);
+                }
+            }
+            Value::Array(arr) => {
+                for v in arr {
+                    collect_refs(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for name in schemas.keys() {
+        let mut stack = Vec::new();
+        assert_acyclic(name, schemas, &mut stack);
+    }
+
     // Path traversal is strictly rejected
     let (st, _, bad) = send_json(
         &app,
