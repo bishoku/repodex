@@ -1577,7 +1577,11 @@ async fn spawn_mock_bitbucket_server(main_sha: String, pr_sha: String) -> String
         )
         .route(
             "/rest/api/1.0/projects/PAY/repos/payment-gateway/pull-requests/42/activities",
-            get(|| async {
+            get(|axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String,String>>| async move {
+                if params.get("start").is_none_or(|s| s == "0") {
+                    return Json(json!({"values":[{"action":"OPENED"}],"isLastPage":false,"nextPageStart":73}));
+                }
+                assert_eq!(params["start"], "73");
                 Json(json!({
                     "isLastPage": true,
                     "values": [
@@ -1705,6 +1709,12 @@ async fn test_phase2_bitbucket_discovery_pr_workflows_and_auto_base_diff() {
     assert_eq!(comments[0]["id"], 101);
     assert_eq!(comments[1]["parent_id"], 101);
 
+    // A concurrent push changes the Git ref after REST has selected a snapshot.
+    run_git(
+        &bare_upstream,
+        &["update-ref", "refs/pull-requests/42/from", &main_sha],
+    );
+
     // Auto-base PR diff: omit `base_ref`, pass ONLY `head_ref: "pr:42"`!
     let (st, _, pr_diff) = send_json(
         &app,
@@ -1756,6 +1766,7 @@ async fn test_phase2_bitbucket_discovery_pr_workflows_and_auto_base_diff() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(pr_hist["resolved_commit"], pr_sha);
     assert_eq!(pr_hist["commits"].as_array().unwrap().len(), 1);
 
     // Write tool guard: posting a comment returns 403 WRITE_TOOLS_DISABLED when disabled
@@ -1880,4 +1891,93 @@ async fn diff_uses_both_versions_and_excludes_unchanged_context() {
             "{diff}"
         );
     }
+}
+
+#[tokio::test]
+async fn ranked_search_and_literal_batch_paths_survive_git_quoting() {
+    let upstream = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let repo = upstream.path().join("scm/PAY/gateway.git");
+    std::fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    let old = "a/Ödeme b/eski \"ad\".rs";
+    let new = "z/Ödeme b/yeni\t[1].rs";
+    write_repo_file(&repo, old, "fn charge() {}\n");
+    write_repo_file(
+        &repo,
+        "a.rs",
+        "fn recharge() {}\nfn charge_now() {}\nfn CHARGE() {}\n",
+    );
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "initial"]);
+    run_git(&repo, &["checkout", "-b", "feature"]);
+    write_repo_file(&repo, new, "fn charge() {}\n");
+    run_git(&repo, &["rm", old]);
+    write_repo_file(&repo, "Örnek.rs", "fn other() {}\n");
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "rename"]);
+    let app = build_router(AppState::new(test_config(upstream.path(), data.path())).unwrap());
+    let (st, _, diff) = send_json(
+        &app,
+        "POST",
+        "/v1/code/diff",
+        Some(json!({
+            "project_key":"PAY","repo_slug":"gateway","base_ref":"main","head_ref":"feature"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{diff}");
+    let files = diff["files"].as_array().unwrap();
+    assert!(
+        files
+            .iter()
+            .any(|f| f["path"] == new && f["old_path"] == old && f["status"] == "renamed"),
+        "{diff}"
+    );
+    assert!(files
+        .iter()
+        .any(|f| f["path"] == "Örnek.rs" && f["affected_symbols"] == json!(["other"])));
+    for (mode, count) in [("exact", 2), ("prefix", 3), ("substring", 4)] {
+        let (st,_,res) = send_json(&app,"POST","/v1/code/symbols",Some(json!({
+            "project_key":"PAY","repo_slug":"gateway","git_ref":"feature","query":"charge","match_mode":mode,"limit":1
+        })),None).await;
+        assert_eq!(st, StatusCode::OK, "{res}");
+        assert_eq!(res["total_matches"], count);
+        assert_eq!(res["matches"][0]["path"], new);
+        assert_eq!(res["truncated"], true);
+    }
+    let (st,_,batch) = send_json(&app,"POST","/v1/code/read_batch",Some(json!({
+        "project_key":"PAY","repo_slug":"gateway","git_ref":"feature","items":[{"path":new},{"path":"a.rs"},{"path":new}]
+    })),None).await;
+    assert_eq!(st, StatusCode::OK, "{batch}");
+    assert_eq!(batch["results"][0]["path"], new);
+    assert_eq!(batch["results"][0]["ok"], true);
+    assert_eq!(batch["results"][2], batch["results"][0]);
+}
+
+#[tokio::test]
+async fn pr_with_unrelated_histories_does_not_return_a_two_dot_diff() {
+    let upstream = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let repo = create_multilang_upstream_repo(upstream.path(), "PAY", "gateway");
+    let tree = run_git(&repo, &["rev-parse", "main^{tree}"]);
+    let disconnected = run_git(&repo, &["commit-tree", &tree, "-m", "unrelated"]);
+    run_git(
+        &repo,
+        &["update-ref", "refs/pull-requests/42/from", &disconnected],
+    );
+    let app = build_router(AppState::new(test_config(upstream.path(), data.path())).unwrap());
+    let (st, _, res) = send_json(
+        &app,
+        "POST",
+        "/v1/code/diff",
+        Some(json!({
+            "project_key":"PAY","repo_slug":"gateway","base_ref":"main","head_ref":"pr:42"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{res}");
+    assert!(res["message"].as_str().unwrap().contains("common ancestor"));
 }

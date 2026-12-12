@@ -423,40 +423,61 @@ impl BitbucketClient {
             "/projects/{project_key}/repos/{repo_slug}/pull-requests/{pr_id}/activities"
         ))?;
         let fetch_limit = (limit * 2).clamp(25, 200);
-        let payload = self
-            .send_get(&url, &[("limit", fetch_limit.to_string())])
-            .await?;
-
         let mut comments = Vec::new();
-        if let Some(values) = payload.get("values").and_then(Value::as_array) {
-            for activity in values {
-                if activity.get("action").and_then(Value::as_str) != Some("COMMENTED") {
-                    continue;
-                }
-                let anchor_path = activity
-                    .get("commentAnchor")
-                    .and_then(|a| a.get("path"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let anchor_line = activity
-                    .get("commentAnchor")
-                    .and_then(|a| a.get("line"))
-                    .and_then(Value::as_u64)
-                    .map(|l| l as usize);
+        let mut start = 0;
+        while comments.len() < limit {
+            let payload = self
+                .send_get(
+                    &url,
+                    &[
+                        ("limit", fetch_limit.to_string()),
+                        ("start", start.to_string()),
+                    ],
+                )
+                .await?;
+            if let Some(values) = payload.get("values").and_then(Value::as_array) {
+                for activity in values {
+                    if activity.get("action").and_then(Value::as_str) != Some("COMMENTED") {
+                        continue;
+                    }
+                    let anchor_path = activity
+                        .get("commentAnchor")
+                        .and_then(|a| a.get("path"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let anchor_line = activity
+                        .get("commentAnchor")
+                        .and_then(|a| a.get("line"))
+                        .and_then(Value::as_u64)
+                        .map(|l| l as usize);
 
-                if let Some(comment_obj) = activity.get("comment") {
-                    flatten_comment_tree(
-                        comment_obj,
-                        None,
-                        anchor_path.as_deref(),
-                        anchor_line,
-                        &mut comments,
-                    );
-                }
-                if comments.len() >= limit {
-                    break;
+                    if let Some(comment_obj) = activity.get("comment") {
+                        flatten_comment_tree(
+                            comment_obj,
+                            None,
+                            anchor_path.as_deref(),
+                            anchor_line,
+                            &mut comments,
+                        );
+                    }
+                    if comments.len() >= limit {
+                        break;
+                    }
                 }
             }
+            if comments.len() >= limit
+                || payload.get("isLastPage").and_then(Value::as_bool) != Some(false)
+            {
+                break;
+            }
+            start = payload
+                .get("nextPageStart")
+                .and_then(Value::as_u64)
+                .filter(|&next| next > start)
+                .ok_or_else(|| AppError::UpstreamGitError {
+                    message: "Bitbucket PR activities returned an invalid nextPageStart.".into(),
+                    suggestion: None,
+                })?;
         }
         comments.truncate(limit);
         Ok(comments)

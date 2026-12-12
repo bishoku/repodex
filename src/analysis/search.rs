@@ -94,48 +94,86 @@ pub fn suggest_paths(all_paths: &[String], requested: &str, max_suggestions: usi
     let req_lower = requested.trim().to_ascii_lowercase();
     let req_base = req_lower.rsplit('/').next().unwrap_or(&req_lower);
 
-    let mut scored: Vec<(usize, &String)> = all_paths
-        .iter()
-        .map(|p| {
-            let p_lower = p.to_ascii_lowercase();
-            let p_base = p_lower.rsplit('/').next().unwrap_or(&p_lower);
-            let dist = levenshtein(&req_lower, &p_lower).min(levenshtein(req_base, p_base));
-            let bonus = if p_lower.contains(req_base) { 0 } else { 3 };
-            (dist + bonus, p)
-        })
-        .collect();
-
-    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-    scored
+    if max_suggestions == 0 {
+        return Vec::new();
+    }
+    let req_len = req_lower.chars().count();
+    let base_len = req_base.chars().count();
+    let mut best = std::collections::BinaryHeap::new();
+    for path in all_paths {
+        let lower = path.to_ascii_lowercase();
+        let base = lower.rsplit('/').next().unwrap_or(&lower);
+        let penalty = if lower.contains(req_base) { 0 } else { 3 };
+        // Length difference bounds edit distance from below. Prune only
+        // candidates that cannot beat the current top K, including ties.
+        let full_bound = req_len.abs_diff(lower.chars().count());
+        let base_bound = base_len.abs_diff(base.chars().count());
+        let bound = (full_bound.min(base_bound) + penalty, path);
+        if best.len() == max_suggestions && best.peek().is_some_and(|worst| bound >= *worst) {
+            continue;
+        }
+        let mut distance = levenshtein(req_base, base);
+        if full_bound < distance {
+            distance = distance.min(levenshtein(&req_lower, &lower));
+        }
+        best.push((distance + penalty, path));
+        if best.len() > max_suggestions {
+            best.pop();
+        }
+    }
+    best.into_sorted_vec()
         .into_iter()
-        .take(max_suggestions)
         .map(|(_, p)| p.clone())
         .collect()
 }
 
-/// Returns true if a `SymbolNode` matches `query`, `mode`, and optional `kinds` filter.
-pub fn matches_symbol_query(
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Relevance {
+    Qualified,
+    Name,
+    Folded,
+    Prefix,
+    Substring,
+}
+
+/// Preserve ASCII case folding without allocating lowercase strings per symbol.
+pub(crate) fn symbol_rank(
     sym: &SymbolNode,
-    query_lower: &str,
+    query: &str,
     mode: MatchMode,
     kinds: Option<&[SymbolKind]>,
-) -> bool {
-    if let Some(allowed) = kinds {
-        if !allowed.is_empty() && !allowed.contains(&sym.kind) {
-            return false;
-        }
+) -> Option<Relevance> {
+    if query.is_empty() || kinds.is_some_and(|k| !k.is_empty() && !k.contains(&sym.kind)) {
+        return None;
     }
-
-    let name_lower = sym.name.to_ascii_lowercase();
-    let qn_lower = sym.qualified_name.to_ascii_lowercase();
-
-    match mode {
-        MatchMode::Exact => name_lower == query_lower || qn_lower == query_lower,
-        MatchMode::Prefix => {
-            name_lower.starts_with(query_lower) || qn_lower.starts_with(query_lower)
-        }
-        MatchMode::Substring => name_lower.contains(query_lower) || qn_lower.contains(query_lower),
+    if sym.qualified_name == query {
+        return Some(Relevance::Qualified);
     }
+    if sym.name == query {
+        return Some(Relevance::Name);
+    }
+    let names = [sym.name.as_bytes(), sym.qualified_name.as_bytes()];
+    let q = query.as_bytes();
+    if names.iter().any(|s| s.eq_ignore_ascii_case(q)) {
+        return Some(Relevance::Folded);
+    }
+    if matches!(mode, MatchMode::Exact) {
+        return None;
+    }
+    if names
+        .iter()
+        .any(|s| s.get(..q.len()).is_some_and(|p| p.eq_ignore_ascii_case(q)))
+    {
+        return Some(Relevance::Prefix);
+    }
+    if matches!(mode, MatchMode::Substring)
+        && names
+            .iter()
+            .any(|s| s.windows(q.len()).any(|part| part.eq_ignore_ascii_case(q)))
+    {
+        return Some(Relevance::Substring);
+    }
+    None
 }
 
 /// Find the innermost AST symbol enclosing `line_1based`, returning its `qualified_name`.
@@ -482,33 +520,63 @@ pub fn import_matches_token(import_stmt: &str, token: &str) -> bool {
     if token.is_empty() {
         return false;
     }
-    let hay = import_stmt.as_bytes();
-    let needle = token.as_bytes();
-    if needle.len() > hay.len() {
-        return false;
-    }
-
-    let mut start = 0;
-    while let Some(pos) = import_stmt[start..].find(token) {
-        let abs = start + pos;
-        let before_ok = abs == 0 || !is_ident_byte(hay[abs - 1]);
-        let after_idx = abs + needle.len();
-        let after_ok = after_idx == hay.len() || !is_ident_byte(hay[after_idx]);
-        if before_ok && after_ok {
-            return true;
-        }
-        start = abs + 1;
-    }
-    false
-}
-
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+    let identifier = |c: char| c.is_alphanumeric() || c == '_';
+    import_stmt.match_indices(token).any(|(pos, _)| {
+        !import_stmt[..pos]
+            .chars()
+            .next_back()
+            .is_some_and(identifier)
+            && !import_stmt[pos + token.len()..]
+                .chars()
+                .next()
+                .is_some_and(identifier)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_boundaries_are_unicode_safe() {
+        assert!(!import_matches_token("import x.ÖdemeServisi;", "Ödeme"));
+        assert!(!import_matches_token("import x.Ödeme;", "deme"));
+        assert!(import_matches_token(
+            "import x.ÖdemeServisi, y.Ödeme;",
+            "Ödeme"
+        ));
+    }
+
+    #[test]
+    fn bounded_path_suggestions_agree_with_full_scoring() {
+        let paths: Vec<_> = [
+            "src/Pay.java",
+            "Pay.java",
+            "api/Pay.java",
+            "src/Payment.java",
+            "src/Ödeme.java",
+            "test/pay.js",
+            "a/b/c/d/e/long/path.ts",
+            "app.js",
+            "src/Pay.ts",
+        ]
+        .map(String::from)
+        .into();
+        for req in ["Pay.java", "src/Ödem.java", "a/PaY.js", "x", "README.md"] {
+            let lower = req.to_ascii_lowercase();
+            let base = lower.rsplit('/').next().unwrap();
+            let mut expected = paths.clone();
+            expected.sort_by_key(|path| {
+                let p = path.to_ascii_lowercase();
+                let dist =
+                    levenshtein(&lower, &p).min(levenshtein(base, p.rsplit('/').next().unwrap()));
+                (dist + if p.contains(base) { 0 } else { 3 }, path.clone())
+            });
+            for k in 0..=paths.len() {
+                assert_eq!(suggest_paths(&paths, req, k), expected[..k]);
+            }
+        }
+    }
 
     #[test]
     fn cold_filtered_scan_builds_outline_and_counts_lines_in_one_parse() {

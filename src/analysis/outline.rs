@@ -97,6 +97,17 @@ fn collapse_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Retain small values verbatim and avoid copying large initializers into
+/// cached outlines. Use the grammar field so equals signs in types survive.
+fn binding_signature(declaration: Node<'_>, value: Option<Node<'_>>, bytes: &[u8]) -> String {
+    if let Some(v) = value.filter(|v| v.end_byte() - v.start_byte() > 256) {
+        let prefix =
+            std::str::from_utf8(&bytes[declaration.start_byte()..v.start_byte()]).unwrap_or("");
+        return format!("{} ...", collapse_whitespace(prefix));
+    }
+    collapse_whitespace(node_text(declaration, bytes).trim_end_matches(';'))
+}
+
 /// Extract the declaration signature up to the body node (or opening brace), stripping the body.
 fn signature_before_body(node: Node<'_>, body: Option<Node<'_>>, bytes: &[u8]) -> String {
     let start = node.start_byte();
@@ -251,7 +262,17 @@ fn extract_java(
                 };
                 let annotations = extract_java_annotations(child, bytes);
                 let doc_comment = preceding_doc_comment(child, bytes);
-                let signature = collapse_whitespace(text.trim_end_matches(';'));
+                // A Java field declaration can bind multiple variables. Keep
+                // shared modifiers and type, but summarize each value separately.
+                let prefix = child
+                    .child_by_field_name("declarator")
+                    .map(|first| {
+                        collapse_whitespace(
+                            std::str::from_utf8(&bytes[child.start_byte()..first.start_byte()])
+                                .unwrap_or(""),
+                        )
+                    })
+                    .unwrap_or_default();
 
                 let mut c = child.walk();
                 for sub in child.children(&mut c) {
@@ -263,7 +284,13 @@ fn extract_java(
                                 name,
                                 qualified_name,
                                 kind,
-                                signature: signature.clone(),
+                                signature: format!(
+                                    "{} {}",
+                                    prefix,
+                                    binding_signature(sub, sub.child_by_field_name("value"), bytes)
+                                )
+                                .trim()
+                                .to_owned(),
                                 annotations: annotations.clone(),
                                 doc_comment: doc_comment.clone(),
                                 start_line: child.start_position().row + 1,
@@ -412,7 +439,11 @@ fn extract_go(root: Node<'_>, bytes: &[u8], imports: &mut Vec<String>, out: &mut
                                 name: name.clone(),
                                 qualified_name: name,
                                 kind,
-                                signature: collapse_whitespace(node_text(spec, bytes)),
+                                signature: binding_signature(
+                                    spec,
+                                    spec.child_by_field_name("value"),
+                                    bytes,
+                                ),
                                 annotations: Vec::new(),
                                 doc_comment: doc.clone(),
                                 start_line: spec.start_position().row + 1,
@@ -603,7 +634,7 @@ fn extract_rust(
                     name,
                     qualified_name,
                     kind: SymbolKind::Constant,
-                    signature: collapse_whitespace(node_text(child, bytes).trim_end_matches(';')),
+                    signature: binding_signature(child, child.child_by_field_name("value"), bytes),
                     annotations: extract_rust_attributes(child, bytes),
                     doc_comment: preceding_doc_comment(child, bytes),
                     start_line: child.start_position().row + 1,
@@ -895,9 +926,11 @@ fn extract_ts_js_decl(
                             name: name.clone(),
                             qualified_name: qualify(parent, &name),
                             kind: SymbolKind::Constant,
-                            signature: collapse_whitespace(
-                                node_text(node, bytes).trim_end_matches(';'),
-                            ),
+                            signature: if node.named_child_count() > 1 {
+                                format!("const {}", binding_signature(decl, value, bytes))
+                            } else {
+                                binding_signature(node, value, bytes)
+                            },
                             annotations: Vec::new(),
                             doc_comment: inherited_doc
                                 .cloned()
@@ -1046,7 +1079,11 @@ fn extract_python(
                                         } else {
                                             SymbolKind::Field
                                         },
-                                        signature: collapse_whitespace(node_text(assign, bytes)),
+                                        signature: binding_signature(
+                                            assign,
+                                            assign.child_by_field_name("right"),
+                                            bytes,
+                                        ),
                                         annotations: Vec::new(),
                                         doc_comment: preceding_doc_comment(child, bytes),
                                         start_line: child.start_position().row + 1,
@@ -1140,4 +1177,46 @@ fn extract_python_docstring(body: Node<'_>, bytes: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_initializers_are_compact_and_small_literals_survive() {
+        let payload = "Ö".repeat(300);
+        for (path, source) in [
+            (
+                "a.ts",
+                format!("export const CONFIG: string = \"{payload}\";"),
+            ),
+            ("a.js", format!("const CONFIG = {{ value: '{payload}' }};")),
+            (
+                "a.java",
+                format!("class A {{ static final String CONFIG = \"{payload}\"; }}"),
+            ),
+            ("a.go", format!("package p\nconst CONFIG = \"{payload}\"")),
+            ("a.rs", format!("pub const CONFIG: &str = \"{payload}\";")),
+            ("a.py", format!("CONFIG = '{payload}'")),
+        ] {
+            let idx = parse_file_index(path, &source);
+            let item =
+                crate::analysis::search::find_symbol_in_file(&idx.symbols, "CONFIG").unwrap();
+            assert!(
+                item.signature.contains("CONFIG") && item.signature.ends_with("= ..."),
+                "{path} {}",
+                item.signature
+            );
+        }
+        let java = parse_file_index(
+            "a.java",
+            &format!("class C {{ static final String S = \"ok\", CONFIG = \"{payload}\"; }}"),
+        );
+        let fields = &java.symbols[0].children;
+        assert_eq!(fields[0].signature, "static final String S = \"ok\"");
+        assert_eq!(fields[1].signature, "static final String CONFIG = ...");
+        let small = parse_file_index("a.ts", "const PORT = 8080;");
+        assert_eq!(small.symbols[0].signature, "const PORT = 8080");
+    }
 }

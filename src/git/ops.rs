@@ -559,6 +559,7 @@ pub async fn diff_commits(
         .arg("diff")
         .arg("--no-color")
         .arg("--find-renames")
+        .args(["--raw", "-z", "--patch", "--no-ext-diff"])
         .arg(format!("--unified={context_lines}"))
         .arg(base_commit)
         .arg(head_commit)
@@ -577,22 +578,60 @@ pub async fn diff_commits(
     }
 
     let text = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_unified_diff(&text))
+    parse_unified_diff(&text)
 }
 
-fn parse_unified_diff(diff_text: &str) -> Vec<RawDiffFile> {
+fn parse_unified_diff(output: &str) -> AppResult<Vec<RawDiffFile>> {
     use crate::models::DiffFileStatus;
 
-    let mut files: Vec<RawDiffFile> = Vec::new();
-    let mut current_file: Option<RawDiffFile> = None;
-    let mut current_hunk: Option<RawDiffHunk> = None;
-
-    let flush_hunk = |file: &mut Option<RawDiffFile>, hunk: &mut Option<RawDiffHunk>| {
-        if let (Some(f), Some(h)) = (file.as_mut(), hunk.take()) {
-            f.hunks.push(h);
-        }
+    if output.is_empty() {
+        return Ok(Vec::new());
+    }
+    // --raw -z --patch emits unquoted paths, followed by an empty record
+    // and the patch in the same order. Header text is ambiguous even for
+    // ordinary names containing " b/".
+    let malformed = || AppError::Internal {
+        message: "Unexpected git diff metadata or patch count.".into(),
     };
-
+    let (metadata, diff_text) = output.split_once("\0\0").ok_or_else(malformed)?;
+    let mut fields = metadata.split('\0');
+    let mut files = Vec::new();
+    while let Some(header) = fields.next() {
+        let status = header
+            .split_whitespace()
+            .next_back()
+            .and_then(|s| s.chars().next())
+            .ok_or_else(malformed)?;
+        let first = fields.next().ok_or_else(malformed)?;
+        let mut push = |path: &str, old_path: Option<&str>, status| {
+            files.push(RawDiffFile {
+                path: path.to_owned(),
+                old_path: old_path.map(str::to_owned),
+                status,
+                additions: 0,
+                deletions: 0,
+                hunks: Vec::new(),
+            })
+        };
+        match status {
+            'A' => push(first, None, DiffFileStatus::Added),
+            'D' => push(first, None, DiffFileStatus::Deleted),
+            'M' => push(first, None, DiffFileStatus::Modified),
+            'R' => push(
+                fields.next().ok_or_else(malformed)?,
+                Some(first),
+                DiffFileStatus::Renamed,
+            ),
+            // Git represents a type change as two patches.
+            'T' => {
+                push(first, None, DiffFileStatus::Deleted);
+                push(first, None, DiffFileStatus::Added);
+            }
+            _ => return Err(malformed()),
+        }
+    }
+    let mut remaining = files.iter_mut();
+    let mut current_file = None;
     fn record(ranges: &mut Vec<(usize, usize)>, line: usize) {
         if let Some((_, end)) = ranges.last_mut() {
             if *end + 1 == line {
@@ -604,53 +643,15 @@ fn parse_unified_diff(diff_text: &str) -> Vec<RawDiffFile> {
     }
     let (mut old, mut new) = (0, 0);
     for line in diff_text.lines() {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            flush_hunk(&mut current_file, &mut current_hunk);
-            if let Some(f) = current_file.take() {
-                files.push(f);
-            }
-            let (a_path, b_path) = parse_diff_git_paths(rest);
-            current_file = Some(RawDiffFile {
-                path: b_path.clone(),
-                old_path: if a_path != b_path { Some(a_path) } else { None },
-                status: DiffFileStatus::Modified,
-                additions: 0,
-                deletions: 0,
-                hunks: Vec::new(),
-            });
+        if line.starts_with("diff --git ") {
+            current_file = Some(remaining.next().ok_or_else(malformed)?);
             continue;
         }
-
-        let Some(file) = current_file.as_mut() else {
-            continue;
-        };
-
-        if current_hunk.is_none() {
-            if line.starts_with("new file mode ") {
-                file.status = DiffFileStatus::Added;
-                continue;
-            }
-            if line.starts_with("deleted file mode ") {
-                file.status = DiffFileStatus::Deleted;
-                continue;
-            }
-            if let Some(from) = line.strip_prefix("rename from ") {
-                file.status = DiffFileStatus::Renamed;
-                file.old_path = Some(from.to_string());
-                continue;
-            }
-            if let Some(to) = line.strip_prefix("rename to ") {
-                file.status = DiffFileStatus::Renamed;
-                file.path = to.to_string();
-                continue;
-            }
-        }
-
+        let file = current_file.as_deref_mut().ok_or_else(malformed)?;
         if line.starts_with("@@ ") {
-            flush_hunk(&mut current_file, &mut current_hunk);
             if let Some((old_start, old_lines, new_start, new_lines)) = parse_hunk_header(line) {
                 (old, new) = (old_start, new_start);
-                current_hunk = Some(RawDiffHunk {
+                file.hunks.push(RawDiffHunk {
                     removed: Vec::new(),
                     added: Vec::new(),
                     old_start,
@@ -664,7 +665,7 @@ fn parse_unified_diff(diff_text: &str) -> Vec<RawDiffFile> {
             continue;
         }
 
-        if let Some(hunk) = current_hunk.as_mut() {
+        if let Some(hunk) = file.hunks.last_mut() {
             match line.as_bytes().first() {
                 Some(b'+') => {
                     file.additions += 1;
@@ -687,23 +688,10 @@ fn parse_unified_diff(diff_text: &str) -> Vec<RawDiffFile> {
         }
     }
 
-    flush_hunk(&mut current_file, &mut current_hunk);
-    if let Some(f) = current_file {
-        files.push(f);
+    if remaining.next().is_some() {
+        return Err(malformed());
     }
-
-    files
-}
-
-fn parse_diff_git_paths(rest: &str) -> (String, String) {
-    // Format: "a/path/to/file b/path/to/file"
-    if let Some(idx) = rest.find(" b/") {
-        let a = rest[..idx].trim_start_matches("a/").to_string();
-        let b = rest[idx + 3..].to_string();
-        return (a, b);
-    }
-    let cleaned = rest.trim_start_matches("a/").to_string();
-    (cleaned.clone(), cleaned)
+    Ok(files)
 }
 
 fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize, usize)> {
@@ -729,7 +717,11 @@ fn parse_range_pair(s: &str) -> Option<(usize, usize)> {
 }
 
 /// Compute `git merge-base <base> <head>` for accurate 3-dot PR diffs.
-pub async fn merge_base(repo_dir: &Path, base_commit: &str, head_commit: &str) -> Option<String> {
+pub async fn merge_base(
+    repo_dir: &Path,
+    base_commit: &str,
+    head_commit: &str,
+) -> AppResult<String> {
     let output = Command::new("git")
         .arg("--git-dir")
         .arg(repo_dir)
@@ -739,16 +731,21 @@ pub async fn merge_base(repo_dir: &Path, base_commit: &str, head_commit: &str) -
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .await
-        .ok()?;
-    if !output.status.success() {
-        return None;
+        .map_err(|e| AppError::Internal {
+            message: format!("Failed to run git merge-base: {e}"),
+        })?;
+    if output.status.code() == Some(1) {
+        return Err(AppError::invalid_input(
+            "The PR source and target have no common ancestor. Verify both refs.",
+        ));
     }
     let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if is_full_sha(&sha) {
-        Some(sha)
-    } else {
-        None
+    if !output.status.success() || !is_full_sha(&sha) {
+        return Err(AppError::Internal {
+            message: format!("Cannot determine the PR merge base ({})", output.status),
+        });
     }
+    Ok(sha)
 }
 
 /// Resolve the first parent commit (`<sha>^`) for single-commit diffs.
@@ -862,8 +859,8 @@ mod tests {
     #[test]
     fn hunk_lines_with_header_like_prefixes_are_changes() {
         let files = parse_unified_diff(
-            "diff --git a/a b/a\n@@ -1,3 +1,3 @@\n context\n---i;\n+++i;\n end\n",
-        );
+            ":100644 100644 abc def M\0a\0\0diff --git a/a b/a\n@@ -1,3 +1,3 @@\n context\n---i;\n+++i;\n end\n",
+        ).unwrap();
         let h = &files[0].hunks[0];
         assert_eq!(h.added, [(2, 2)]);
         assert_eq!(h.removed, [(2, 2)]);

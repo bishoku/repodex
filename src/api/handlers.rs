@@ -349,25 +349,40 @@ pub async fn exec_read_code_batch(
         .ensure_repo_and_resolve(&req.repo_target())
         .await?;
 
-    // Fetch the tree once to resolve all requested paths -> blob_shas in O(1).
-    let tree_entries = state.repo_manager.list_tree(&resolved, None).await?;
-    let all_paths: Vec<String> = tree_entries.iter().map(|e| e.path.clone()).collect();
-    let entry_map: HashMap<String, ops::TreeEntry> = tree_entries
-        .into_iter()
-        .map(|e| (e.path.clone(), e))
+    let paths: HashSet<_> = req
+        .items
+        .iter()
+        .filter_map(|item| validate_repo_path(&item.path).ok())
         .collect();
-
+    let requested: Vec<_> = paths.iter().map(String::as_str).collect();
+    let entries = if requested.is_empty() {
+        Vec::new()
+    } else {
+        ops::list_tree_paths(&resolved.repo_path, &resolved.resolved_commit, &requested).await?
+    };
+    let entry_map: HashMap<_, _> = entries
+        .into_iter()
+        .filter(|file| paths.contains(&file.path))
+        .map(|file| (file.path.clone(), file))
+        .collect();
     let max_bytes = state.config.max_file_bytes as u64;
-    let mut shas_to_fetch = HashSet::new();
-    for item in &req.items {
-        if let Ok(clean_path) = validate_repo_path(&item.path) {
-            if let Some(meta) = entry_map.get(&clean_path) {
-                if meta.size_bytes.map(|s| s <= max_bytes).unwrap_or(true) {
-                    shas_to_fetch.insert(meta.blob_sha.clone());
-                }
-            }
-        }
-    }
+    let shas_to_fetch: HashSet<_> = entry_map
+        .values()
+        .filter(|file| file.size_bytes.is_none_or(|n| n <= max_bytes))
+        .map(|file| file.blob_sha.clone())
+        .collect();
+    // Only missing paths require repository-wide suggestions. Share the fallback listing.
+    let all_paths: Vec<_> = if entry_map.len() < paths.len() {
+        state
+            .repo_manager
+            .list_tree(&resolved, None)
+            .await?
+            .into_iter()
+            .map(|e| e.path)
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let sha_list: Vec<String> = shas_to_fetch.into_iter().collect();
     let blobs = state
@@ -574,7 +589,7 @@ pub async fn exec_search_symbols(
     if query.is_empty() {
         return Err(AppError::invalid_input("Field 'query' must not be empty."));
     }
-    let query_lower = query.to_ascii_lowercase();
+    let query = query.to_owned();
     let limit = req.limit.unwrap_or(30).clamp(1, 100);
     let glob_matcher = compile_optional_glob(req.path_glob.as_deref())?;
 
@@ -606,45 +621,45 @@ pub async fn exec_search_symbols(
     let kinds = req.kinds.clone();
     let match_mode = req.match_mode;
 
-    let mut all_matches: Vec<SymbolMatch> = tokio::task::spawn_blocking(move || {
-        candidate_entries
-            .par_iter()
-            .flat_map_iter(|item| {
-                let entry = &item.file;
-                let Some(index) = item.index(&cache, &fetched_blobs) else {
-                    return Vec::new();
-                };
-                search::flatten_symbols(&index.symbols)
-                    .into_iter()
-                    .filter(|sym| {
-                        search::matches_symbol_query(
-                            sym,
-                            &query_lower,
-                            match_mode,
-                            kinds.as_deref(),
-                        )
-                    })
-                    .map(|sym| SymbolMatch {
-                        path: entry.path.clone(),
-                        name: sym.name.clone(),
-                        qualified_name: sym.qualified_name.clone(),
-                        kind: sym.kind,
-                        signature: sym.signature.clone(),
-                        start_line: sym.start_line,
-                        end_line: sym.end_line,
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect()
-    })
-    .await
-    .map_err(|e| AppError::Internal {
-        message: format!("Symbol search task failed: {e}"),
-    })?;
+    let mut all_matches: Vec<(search::Relevance, SymbolMatch)> =
+        tokio::task::spawn_blocking(move || {
+            candidate_entries
+                .par_iter()
+                .flat_map_iter(|item| {
+                    let entry = &item.file;
+                    let Some(index) = item.index(&cache, &fetched_blobs) else {
+                        return Vec::new();
+                    };
+                    search::flatten_symbols(&index.symbols)
+                        .into_iter()
+                        .filter_map(|sym| {
+                            let rank =
+                                search::symbol_rank(sym, &query, match_mode, kinds.as_deref())?;
+                            Some((
+                                rank,
+                                SymbolMatch {
+                                    path: entry.path.clone(),
+                                    name: sym.name.clone(),
+                                    qualified_name: sym.qualified_name.clone(),
+                                    kind: sym.kind,
+                                    signature: sym.signature.clone(),
+                                    start_line: sym.start_line,
+                                    end_line: sym.end_line,
+                                },
+                            ))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        })
+        .await
+        .map_err(|e| AppError::Internal {
+            message: format!("Symbol search task failed: {e}"),
+        })?;
 
-    all_matches.sort_by(|a, b| {
-        a.path
-            .cmp(&b.path)
+    all_matches.sort_by(|(left, a), (right, b)| {
+        left.cmp(right)
+            .then_with(|| a.path.cmp(&b.path))
             .then_with(|| a.start_line.cmp(&b.start_line))
     });
 
@@ -656,7 +671,7 @@ pub async fn exec_search_symbols(
         resolved_commit: resolved.resolved_commit,
         total_matches,
         truncated,
-        matches: all_matches,
+        matches: all_matches.into_iter().map(|(_, m)| m).collect(),
     })
 }
 
@@ -830,6 +845,19 @@ pub async fn get_code_diff(
     Ok(Json(exec_code_diff(&state, req).await?))
 }
 
+async fn pr_snapshot(
+    state: &AppState,
+    target: &crate::models::RepoTarget,
+    id: u64,
+) -> AppResult<(crate::git::manager::ResolvedRepo, String)> {
+    target.validate()?;
+    let pr = state
+        .bitbucket
+        .get_pull_request(&target.project_key, &target.repo_slug, id, false, 0)
+        .await?;
+    state.repo_manager.resolve_pr_snapshot(target, &pr).await
+}
+
 pub async fn exec_code_diff(state: &AppState, req: DiffRequest) -> AppResult<DiffResponse> {
     let context_lines = req.context_lines.unwrap_or(3).min(10);
     let limit_files = req.limit_files.unwrap_or(50).clamp(1, 200);
@@ -855,33 +883,14 @@ pub async fn exec_code_diff(state: &AppState, req: DiffRequest) -> AppResult<Dif
                 pr_id.is_some(),
             )
             .await?
-    } else if let Some(id) = pr_id {
-        // Auto-resolve PR target branch/commit from Bitbucket DC REST API when available.
-        let auto_base = if state.bitbucket.is_http_configured() {
-            let pr = state
-                .bitbucket
-                .get_pull_request(&req.project_key, &req.repo_slug, id, false, 0)
-                .await?;
-            if ops::is_full_sha(&pr.to_commit) {
-                Some(pr.to_commit)
-            } else if !pr.to_branch.is_empty() {
-                Some(pr.to_branch)
-            } else {
-                None
-            }
-        } else {
-            None
+    } else if let Some(id) = pr_id.filter(|_| state.bitbucket.is_http_configured()) {
+        let target = crate::models::RepoTarget {
+            project_key: req.project_key.clone(),
+            repo_slug: req.repo_slug.clone(),
+            git_ref: Some(head_trimmed.to_owned()),
         };
-        state
-            .repo_manager
-            .ensure_repo_and_resolve_pair(
-                &req.project_key,
-                &req.repo_slug,
-                auto_base.as_deref(),
-                head_trimmed,
-                true,
-            )
-            .await?
+        let (head, base) = pr_snapshot(state, &target, id).await?;
+        head.into_diff(base, true).await?
     } else if ops::is_full_sha(head_trimmed) {
         // Single-commit diff: automatically compare `<sha>^` -> `<sha>`.
         state
@@ -900,7 +909,7 @@ pub async fn exec_code_diff(state: &AppState, req: DiffRequest) -> AppResult<Dif
                 &req.repo_slug,
                 None,
                 head_trimmed,
-                false,
+                pr_id.is_some(),
             )
             .await?
     };
@@ -1093,10 +1102,36 @@ pub async fn exec_code_history(
         ));
     }
 
-    let resolved = state
-        .repo_manager
-        .ensure_repo_and_resolve(&req.repo_target())
-        .await?;
+    let target = req.repo_target();
+    let explicit = req
+        .base_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty());
+    let auto_pr = req
+        .git_ref
+        .as_deref()
+        .and_then(parse_pr_shorthand)
+        .filter(|_| explicit.is_none() && state.bitbucket.is_http_configured());
+    let (resolved, base_commit) = if let Some(id) = auto_pr {
+        let (head, base) = pr_snapshot(state, &target, id).await?;
+        (head, Some(base))
+    } else {
+        let head = state.repo_manager.ensure_repo_and_resolve(&target).await?;
+        let base = match explicit {
+            Some(base) => {
+                crate::models::validate_git_ref(base)?;
+                Some(
+                    state
+                        .repo_manager
+                        .resolve_additional_ref(&req.project_key, &req.repo_slug, &head, base)
+                        .await?,
+                )
+            }
+            None => None,
+        };
+        (head, base)
+    };
 
     let mut symbol_matched = None;
     let mut line_range = None;
@@ -1151,43 +1186,6 @@ pub async fn exec_code_history(
             }
         }
     }
-
-    let base_ref_effective = if let Some(b) = req
-        .base_ref
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(b.to_string())
-    } else if let Some(pr_id) = req.git_ref.as_deref().and_then(parse_pr_shorthand) {
-        if state.bitbucket.is_http_configured() {
-            let pr = state
-                .bitbucket
-                .get_pull_request(&req.project_key, &req.repo_slug, pr_id, false, 0)
-                .await?;
-            if ops::is_full_sha(&pr.to_commit) {
-                Some(pr.to_commit)
-            } else if !pr.to_branch.is_empty() {
-                Some(pr.to_branch)
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let base_commit = match base_ref_effective {
-        Some(ref base) => Some(
-            state
-                .repo_manager
-                .resolve_additional_ref(&req.project_key, &req.repo_slug, &resolved, base)
-                .await?,
-        ),
-        None => None,
-    };
 
     let commits = state
         .repo_manager
