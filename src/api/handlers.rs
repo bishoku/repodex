@@ -1214,11 +1214,10 @@ pub async fn exec_find_file_dependents(
             .filter_map(|entry| {
                 let index = if let Some(cached) = cache.get(&entry.blob_sha) {
                     cached
-                } else if let Some(bytes) = fetched_blobs.get(&entry.blob_sha) {
+                } else {
+                    let bytes = fetched_blobs.get(&entry.blob_sha)?;
                     let source = String::from_utf8_lossy(bytes);
                     cache.get_or_parse(&entry.blob_sha, &entry.path, &source)
-                } else {
-                    return None;
                 };
 
                 let matched_imports: Vec<String> = index
