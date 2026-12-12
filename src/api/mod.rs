@@ -44,16 +44,13 @@ impl AppState {
 /// Build the complete Axum router with REST endpoints, native stateless MCP (`/mcp`),
 /// tracing, CORS, compression, timeouts, and optional Bearer auth.
 pub fn build_router(state: Arc<AppState>) -> Router {
+    let mcp_service = mcp::build_mcp_service(Arc::clone(&state));
+
     Router::new()
         .route("/healthz", get(handlers::healthz))
         .route("/openapi.json", get(handlers::openapi_json))
         .route("/docs", get(handlers::docs_ui))
-        .route(
-            "/mcp",
-            post(mcp::mcp_post)
-                .get(mcp::mcp_method_not_allowed)
-                .delete(mcp::mcp_method_not_allowed),
-        )
+        .nest_service("/mcp", mcp_service)
         .route("/v1/status", get(handlers::get_status))
         .route("/v1/code/tree", post(handlers::get_directory_tree))
         .route("/v1/code/outline", post(handlers::get_file_outline))

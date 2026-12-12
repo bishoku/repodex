@@ -1,11 +1,12 @@
 use chrono::{DateTime, Utc};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::error::{AppError, AppResult, ErrorResponse};
 
 /// Common repository targeting fields shared across all `/v1/code/*` endpoints.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
 pub struct RepoTarget {
     /// Upstream project key or namespace (e.g. `"PAY"` for Bitbucket DC or an organization name).
     /// Must contain only `[A-Za-z0-9_.-]+` characters.
@@ -174,7 +175,7 @@ pub struct StatusResponse {
 // ============================================================================
 
 /// Request payload for `POST /v1/code/tree` to list repository file paths.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
 pub struct TreeRequest {
     #[serde(flatten)]
     pub target: RepoTarget,
@@ -223,7 +224,7 @@ pub struct TreeResponse {
 // ============================================================================
 
 /// Request payload for `POST /v1/code/outline` to extract a token-saving AST outline of a file.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
 pub struct OutlineRequest {
     #[serde(flatten)]
     pub target: RepoTarget,
@@ -234,7 +235,7 @@ pub struct OutlineRequest {
 }
 
 /// Structural AST symbol category.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SymbolKind {
     Class,
@@ -305,7 +306,7 @@ pub struct OutlineResponse {
 // ============================================================================
 
 /// Request payload for `POST /v1/code/read` to read a specific symbol or line range from a file.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
 pub struct ReadRequest {
     #[serde(flatten)]
     pub target: RepoTarget,
@@ -362,7 +363,9 @@ pub struct ReadResponse {
 // ============================================================================
 
 /// Matching strategy for symbol search queries.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum MatchMode {
     Exact,
@@ -372,7 +375,7 @@ pub enum MatchMode {
 }
 
 /// Request payload for `POST /v1/code/symbols` to search AST symbol definitions across the repository.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
 pub struct SymbolSearchRequest {
     #[serde(flatten)]
     pub target: RepoTarget,
@@ -446,7 +449,9 @@ pub struct SymbolSearchResponse {
 // ============================================================================
 
 /// AST scope filtering mode for `POST /v1/code/usages`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum UsageScopeFilter {
     /// Return all text/regex matches including comments and string literals.
@@ -459,7 +464,7 @@ pub enum UsageScopeFilter {
 }
 
 /// Request payload for `POST /v1/code/usages` to find identifier or regex references across the repository.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
 pub struct UsageSearchRequest {
     #[serde(flatten)]
     pub target: RepoTarget,
@@ -541,7 +546,7 @@ pub enum DiffFileStatus {
 }
 
 /// Request payload for `POST /v1/code/diff` to compare two refs with AST-aware affected symbols.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
 pub struct DiffRequest {
     /// Upstream project key or namespace (e.g. `"PAY"`).
     #[schema(example = "PAY")]
@@ -659,7 +664,7 @@ pub struct DiffResponse {
 // ============================================================================
 
 /// Request payload for `POST /v1/code/history` to inspect commit history for a repo, file, or AST symbol.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
 pub struct HistoryRequest {
     #[serde(flatten)]
     pub target: RepoTarget,
@@ -721,7 +726,7 @@ pub struct HistoryResponse {
 // ============================================================================
 
 /// A single file/symbol/line-range item inside `POST /v1/code/read_batch`.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
 pub struct ReadBatchItem {
     /// Repository-relative path to the file.
     #[schema(example = "src/main/java/com/example/PaymentService.java")]
@@ -739,7 +744,7 @@ pub struct ReadBatchItem {
 }
 
 /// Request payload for `POST /v1/code/read_batch` to read up to 20 code segments in one round-trip.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
 pub struct ReadBatchRequest {
     #[serde(flatten)]
     pub target: RepoTarget,
@@ -789,7 +794,7 @@ pub struct ReadBatchResponse {
 // ============================================================================
 
 /// Request payload for `POST /v1/code/dependents` to find files importing a target file, module, or symbol.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
 pub struct DependentsRequest {
     #[serde(flatten)]
     pub target: RepoTarget,

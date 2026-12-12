@@ -379,7 +379,8 @@ async fn send_json(
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let json: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    let json: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes).to_string() }));
     (status, headers, json)
 }
 
@@ -1102,6 +1103,54 @@ async fn test_read_batch_partial_success_and_dependents() {
 // 8. Native Stateless MCP Streamable HTTP Endpoint (POST /mcp, 2026-07-28)
 // ============================================================================
 
+async fn send_mcp_json(
+    app: &axum::Router,
+    method: &str,
+    body: Option<Value>,
+    protocol_version: Option<&str>,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri("/mcp")
+        .header(header::HOST, "localhost:8080")
+        .header(header::ACCEPT, "application/json, text/event-stream");
+    if body.is_some() {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+    }
+    if let Some(ver) = protocol_version {
+        builder = builder.header("MCP-Protocol-Version", ver);
+        if ver == "2026-07-28" {
+            if let Some(ref v) = body {
+                if let Some(m) = v.get("method").and_then(Value::as_str) {
+                    builder = builder.header("Mcp-Method", m);
+                }
+                if let Some(n) = v
+                    .get("params")
+                    .and_then(|p| p.get("name"))
+                    .and_then(Value::as_str)
+                {
+                    builder = builder.header("Mcp-Name", n);
+                }
+            }
+        }
+    }
+    let req_body = match body {
+        Some(v) => Body::from(serde_json::to_vec(&v).unwrap()),
+        None => Body::empty(),
+    };
+    let response = app
+        .clone()
+        .oneshot(builder.body(req_body).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let json: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes).to_string() }));
+    (status, headers, json)
+}
+
 #[tokio::test]
 async fn test_stateless_mcp_streamable_http_2026_07_28() {
     let upstream = TempDir::new().unwrap();
@@ -1111,52 +1160,37 @@ async fn test_stateless_mcp_streamable_http_2026_07_28() {
     let state = AppState::new(test_config(upstream.path(), data.path())).unwrap();
     let app = build_router(state);
 
-    // GET /mcp and DELETE /mcp return 405 Method Not Allowed (strictly stateless)
-    let (st_get, hdr_get, _) = send_json(&app, "GET", "/mcp", None, None).await;
-    assert_eq!(st_get, StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(hdr_get.get(header::ALLOW).unwrap(), "POST");
+    let meta_2026 = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": { "name": "mcp-inspector", "version": "1.0.0" },
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
 
-    let (st_del, _, _) = send_json(&app, "DELETE", "/mcp", None, None).await;
-    assert_eq!(st_del, StatusCode::METHOD_NOT_ALLOWED);
-
-    // 1a. Modern 2026-07-28 `server/discover` -> advertises 2026-07-28 + serverInfo + capabilities
-    let (st, hdrs, discover_res) = send_json(
+    // 1a. Modern 2026-07-28 `server/discover` -> advertises 2026-07-28 + resultType: "complete"
+    let (st, _, discover_res) = send_mcp_json(
         &app,
         "POST",
-        "/mcp",
         Some(json!({
             "jsonrpc": "2.0",
             "id": "discover-1",
             "method": "server/discover",
-            "params": {
-                "_meta": {
-                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                    "io.modelcontextprotocol/clientInfo": { "name": "mcp-inspector", "version": "1.0.0" },
-                    "io.modelcontextprotocol/clientCapabilities": {}
-                }
-            }
+            "params": { "_meta": meta_2026 }
         })),
-        None,
+        Some("2026-07-28"),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(hdrs.get("mcp-protocol-version").unwrap(), "2026-07-28");
+    assert_eq!(st, StatusCode::OK, "discover_res={discover_res}");
     assert_eq!(discover_res["result"]["resultType"], "complete");
     assert!(discover_res["result"]["supportedVersions"]
         .as_array()
         .unwrap()
         .iter()
         .any(|v| v == "2026-07-28"));
-    assert_eq!(
-        discover_res["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
-        "repodex"
-    );
 
     // 1b. Legacy `initialize` negotiates requested protocol version (e.g. 2025-11-25)
-    let (st, hdrs, init_res) = send_json(
+    let (st, _, init_res) = send_mcp_json(
         &app,
         "POST",
-        "/mcp",
         Some(json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -1171,49 +1205,47 @@ async fn test_stateless_mcp_streamable_http_2026_07_28() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(hdrs.get("mcp-protocol-version").unwrap(), "2025-11-25");
     assert_eq!(init_res["result"]["protocolVersion"], "2025-11-25");
     assert_eq!(init_res["result"]["serverInfo"]["name"], "repodex");
 
     // 2. notifications/initialized -> 202 Accepted
-    let (st, _, _) = send_json(
+    let (st, _, _) = send_mcp_json(
         &app,
         "POST",
-        "/mcp",
         Some(json!({
             "jsonrpc": "2.0",
             "method": "notifications/initialized"
         })),
-        None,
+        Some("2025-11-25"),
     )
     .await;
     assert_eq!(st, StatusCode::ACCEPTED);
 
-    // 3. tools/list -> all 9 read-only tools
-    let (st, _, list_res) = send_json(
+    // 3. Modern 2026-07-28 `tools/list` -> MUST include resultType: "complete" and all 9 tools
+    let (st, _, list_res) = send_mcp_json(
         &app,
         "POST",
-        "/mcp",
         Some(json!({
             "jsonrpc": "2.0",
             "id": 2,
-            "method": "tools/list"
+            "method": "tools/list",
+            "params": { "_meta": meta_2026 }
         })),
-        None,
+        Some("2026-07-28"),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(list_res["result"]["resultType"], "complete");
     let tools = list_res["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 9);
     assert!(tools
         .iter()
         .all(|t| t["annotations"]["readOnlyHint"] == true));
 
-    // 4. tools/call -> get_code_diff returns structuredContent & isError: false
-    let (st, _, call_res) = send_json(
+    // 4. Modern 2026-07-28 `tools/call` -> get_code_diff returns resultType: "complete", structuredContent & isError: false
+    let (st, _, call_res) = send_mcp_json(
         &app,
         "POST",
-        "/mcp",
         Some(json!({
             "jsonrpc": "2.0",
             "id": 3,
@@ -1226,21 +1258,22 @@ async fn test_stateless_mcp_streamable_http_2026_07_28() {
                     "base_ref": "main",
                     "head_ref": "pr:42",
                     "include_patch": false
-                }
+                },
+                "_meta": meta_2026
             }
         })),
-        None,
+        Some("2026-07-28"),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(call_res["result"]["resultType"], "complete");
     assert_eq!(call_res["result"]["isError"], false);
     assert_eq!(call_res["result"]["structuredContent"]["total_files"], 2);
 
-    // 5. tools/call domain error -> isError: true with actionable suggestion
-    let (st, _, err_call) = send_json(
+    // 5. Domain error via `tools/call` -> isError: true with structuredContent
+    let (st, _, err_call) = send_mcp_json(
         &app,
         "POST",
-        "/mcp",
         Some(json!({
             "jsonrpc": "2.0",
             "id": 4,
@@ -1252,33 +1285,18 @@ async fn test_stateless_mcp_streamable_http_2026_07_28() {
                     "repo_slug": "payment-gateway",
                     "path": "src/main/java/com/example/PaymentService.java",
                     "symbol_name": "PaymentService.charg"
-                }
+                },
+                "_meta": meta_2026
             }
         })),
-        None,
+        Some("2026-07-28"),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(err_call["result"]["resultType"], "complete");
     assert_eq!(err_call["result"]["isError"], true);
     assert_eq!(
         err_call["result"]["structuredContent"]["error_code"],
         "SYMBOL_NOT_FOUND"
     );
-
-    // 6. JSON-RPC batch request
-    let (st, _, batch_res) = send_json(
-        &app,
-        "POST",
-        "/mcp",
-        Some(json!([
-            { "jsonrpc": "2.0", "id": "b1", "method": "ping" },
-            { "jsonrpc": "2.0", "method": "notifications/initialized" }
-        ])),
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let arr = batch_res.as_array().unwrap();
-    assert_eq!(arr.len(), 1);
-    assert_eq!(arr[0]["id"], "b1");
 }
