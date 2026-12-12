@@ -1981,3 +1981,114 @@ async fn pr_with_unrelated_histories_does_not_return_a_two_dot_diff() {
     assert_eq!(st, StatusCode::BAD_REQUEST, "{res}");
     assert!(res["message"].as_str().unwrap().contains("common ancestor"));
 }
+
+#[tokio::test]
+async fn java_overload_selection_round_trips_across_tools() {
+    let upstream = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let repo = upstream.path().join("scm/PAY/gateway.git");
+    std::fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    let source = "package com.acme;\nclass Pay {\n  void save(String id) { first(); }\n  void save(@Valid final String id, boolean audit) { second(); }\n}\n";
+    write_repo_file(&repo, "Pay.java", source);
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "initial"]);
+    write_repo_file(
+        &repo,
+        "Pay.java",
+        &source.replace("second()", "auditEvent()"),
+    );
+    run_git(&repo, &["commit", "-am", "audit"]);
+    let sha = run_git(&repo, &["rev-parse", "HEAD"]);
+    let app = build_router(AppState::new(test_config(upstream.path(), data.path())).unwrap());
+    let request = |symbol: &str| json!({"project_key":"PAY","repo_slug":"gateway","path":"Pay.java","symbol_name":symbol});
+    let key = "Pay.save(String,boolean)";
+    for uri in ["/v1/code/read", "/v1/code/history"] {
+        let (st, _, error) = send_json(&app, "POST", uri, Some(request("Pay.save")), None).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["error_code"], "INVALID_INPUT");
+        let suggestion = error["suggestion"].as_str().unwrap();
+        assert!(
+            suggestion.contains("Pay.save(String) [3-3]")
+                && suggestion.contains("Pay.save(String,boolean) [4-4]")
+        );
+        let (st, _, body) = send_json(
+            &app,
+            "POST",
+            uri,
+            Some(request("com.acme.Pay.save(String, boolean)")),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["symbol_matched"], key);
+        if uri.ends_with("history") {
+            assert_eq!(body["commits"][0]["subject"], "audit");
+        } else {
+            assert_eq!(body["start_line"], 4);
+            assert!(body["content"].as_str().unwrap().contains("auditEvent"));
+        }
+    }
+    let (_, _, batch) = send_json(
+        &app,
+        "POST",
+        "/v1/code/read_batch",
+        Some(json!({
+            "project_key":"PAY","repo_slug":"gateway","items":[
+                {"path":"Pay.java","symbol_name":"save"},
+                {"path":"Pay.java","symbol_name":"save(String)"}
+            ]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(batch["results"][0]["error"]["error_code"], "INVALID_INPUT");
+    assert_eq!(batch["results"][1]["start_line"], 3);
+    let (_, _, matches) = send_json(
+        &app,
+        "POST",
+        "/v1/code/symbols",
+        Some(json!({
+            "project_key":"PAY","repo_slug":"gateway","query":key,"match_mode":"exact"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(matches["total_matches"], 1);
+    assert_eq!(matches["matches"][0]["qualified_name"], "Pay.save");
+    assert_eq!(matches["matches"][0]["start_line"], 4);
+    let (_, _, diff) = send_json(
+        &app,
+        "POST",
+        "/v1/code/diff",
+        Some(json!({
+            "project_key":"PAY","repo_slug":"gateway","head_ref":sha
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(diff["files"][0]["affected_symbols"], json!([key]));
+    for (name, ambiguous) in [("Pay.save", true), (key, false)] {
+        let (_, _, call) = send_mcp_json(
+            &app,
+            "POST",
+            Some(json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                    "name":"read_code_segment","arguments":request(name),
+                    "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                        "io.modelcontextprotocol/clientInfo":{"name":"test","version":"1"},
+                        "io.modelcontextprotocol/clientCapabilities":{}}
+                }
+            })),
+            Some("2026-07-28"),
+        )
+        .await;
+        assert_eq!(call["result"]["isError"], ambiguous, "{call}");
+        let content = &call["result"]["structuredContent"];
+        if ambiguous {
+            assert_eq!(content["error_code"], "INVALID_INPUT");
+        } else {
+            assert_eq!(content["start_line"], 4);
+        }
+    }
+}

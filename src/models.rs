@@ -269,9 +269,17 @@ pub enum SymbolKind {
     Constant,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct JavaMethod {
+    pub parameters: String,
+    pub overloaded: bool,
+}
+
 /// Internal hierarchical AST symbol declaration extracted via Tree-sitter (with function/method bodies stripped).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SymbolNode {
+    #[serde(skip)]
+    pub(crate) java_method: Option<Box<JavaMethod>>,
     /// Unqualified symbol name (e.g. `"createOrder"`).
     pub name: String,
     /// Fully qualified symbol name within the file (e.g. `"OrderService.createOrder"`).
@@ -293,6 +301,17 @@ pub struct SymbolNode {
     /// Nested child symbols (e.g. methods and fields inside a class, struct, or impl block).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<SymbolNode>,
+}
+
+impl SymbolNode {
+    /// A lookup key suitable for follow-up reads, including from diff hunks.
+    pub(crate) fn lookup_name(&self) -> String {
+        if let Some(method) = self.java_method.as_ref().filter(|m| m.overloaded) {
+            format!("{}{}", self.qualified_name, method.parameters)
+        } else {
+            self.qualified_name.clone()
+        }
+    }
 }
 
 /// A non-recursive member symbol (method, field, constant, or nested inner member) inside an `OutlineSymbol`.

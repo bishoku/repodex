@@ -21,7 +21,7 @@ use crate::models::{
 #[openapi(
     info(
         title = "repodex — Stateless Git & Tree-sitter Code Intelligence API",
-        version = "0.2.2",
+        version = "0.2.3",
         description = "Lightweight, stateless REST & MCP (Streamable HTTP 2026-07-28) API providing structural code reading, batched reads, Tree-sitter AST symbol outlines, AST-aware diffs (with automatic Bitbucket PR base resolution), symbol commit history, reverse-import dependents, symbol search, git-grep-accelerated AST usage discovery, and Bitbucket Data Center SCM/PR workflow tools.",
         license(name = "MIT", identifier = "MIT")
     ),

@@ -1,3 +1,5 @@
+pub mod java;
+
 use tree_sitter::{Node, Parser};
 
 use crate::analysis::languages::SupportedLanguage;
@@ -6,6 +8,7 @@ use crate::models::{SymbolKind, SymbolNode};
 /// Compact structural index of a single file, safe to cache in RAM by `blob_sha`.
 #[derive(Debug, Clone)]
 pub struct ParsedFileIndex {
+    pub java: Option<Box<java::JavaFile>>,
     pub language: String,
     pub total_lines: usize,
     pub imports: Vec<String>,
@@ -39,6 +42,7 @@ pub(super) fn index_tree(
     let total_lines = count_lines(source);
     let Some(tree) = tree else {
         return ParsedFileIndex {
+            java: None,
             language: lang.as_str().to_string(),
             total_lines,
             imports: Vec::new(),
@@ -51,18 +55,33 @@ pub(super) fn index_tree(
     let mut imports = Vec::new();
     let mut symbols = Vec::new();
 
+    let mut java = None;
     match lang {
-        SupportedLanguage::Java => extract_java(root, bytes, None, &mut imports, &mut symbols),
+        SupportedLanguage::Java => {
+            let mut facts = Box::<java::JavaFile>::default();
+            java::extract_java(root, bytes, None, &mut imports, &mut symbols, &mut facts);
+            java = Some(facts);
+        }
         SupportedLanguage::Go => extract_go(root, bytes, &mut imports, &mut symbols),
         SupportedLanguage::Rust => extract_rust(root, bytes, None, &mut imports, &mut symbols),
         SupportedLanguage::TypeScript | SupportedLanguage::Tsx | SupportedLanguage::JavaScript => {
             extract_ts_js(root, bytes, None, &mut imports, &mut symbols)
         }
-        SupportedLanguage::Python => extract_python(root, bytes, None, &mut imports, &mut symbols),
+        SupportedLanguage::Python => {
+            if source.contains("import") {
+                visit_named(root, |n| {
+                    if matches!(n.kind(), "import_statement" | "import_from_statement") {
+                        imports.push(collapse_whitespace(node_text(n, bytes)));
+                    }
+                });
+            }
+            extract_python(root, bytes, None, &mut symbols);
+        }
         SupportedLanguage::PlainText => {}
     }
 
     ParsedFileIndex {
+        java,
         language: lang.as_str().to_string(),
         total_lines,
         imports,
@@ -167,168 +186,6 @@ fn preceding_doc_comment(node: Node<'_>, bytes: &[u8]) -> Option<String> {
 }
 
 // ============================================================================
-// Java Extraction
-// ============================================================================
-
-fn extract_java(
-    node: Node<'_>,
-    bytes: &[u8],
-    parent: Option<&str>,
-    imports: &mut Vec<String>,
-    out: &mut Vec<SymbolNode>,
-) {
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        match child.kind() {
-            "import_declaration" => {
-                imports.push(collapse_whitespace(node_text(child, bytes)));
-            }
-            "class_declaration"
-            | "record_declaration"
-            | "interface_declaration"
-            | "enum_declaration"
-            | "annotation_type_declaration" => {
-                let kind = match child.kind() {
-                    "interface_declaration" | "annotation_type_declaration" => {
-                        SymbolKind::Interface
-                    }
-                    "enum_declaration" => SymbolKind::Enum,
-                    _ => SymbolKind::Class,
-                };
-                let name = child
-                    .child_by_field_name("name")
-                    .map(|n| node_text(n, bytes).to_string())
-                    .unwrap_or_else(|| "<anonymous>".to_string());
-                let qualified_name = qualify(parent, &name);
-                let body = child.child_by_field_name("body");
-                let annotations = extract_java_annotations(child, bytes);
-                let doc_comment = preceding_doc_comment(child, bytes);
-                let signature = signature_before_body(child, body, bytes);
-
-                let mut children = Vec::new();
-                if let Some(body_node) = body {
-                    extract_java(
-                        body_node,
-                        bytes,
-                        Some(&qualified_name),
-                        imports,
-                        &mut children,
-                    );
-                }
-
-                out.push(SymbolNode {
-                    name,
-                    qualified_name,
-                    kind,
-                    signature,
-                    annotations,
-                    doc_comment,
-                    start_line: child.start_position().row + 1,
-                    end_line: child.end_position().row + 1,
-                    children,
-                });
-            }
-            "method_declaration" | "constructor_declaration" => {
-                let name = child
-                    .child_by_field_name("name")
-                    .map(|n| node_text(n, bytes).to_string())
-                    .unwrap_or_else(|| "<init>".to_string());
-                let qualified_name = qualify(parent, &name);
-                let body = child.child_by_field_name("body");
-                let annotations = extract_java_annotations(child, bytes);
-                let doc_comment = preceding_doc_comment(child, bytes);
-                let signature = signature_before_body(child, body, bytes);
-
-                out.push(SymbolNode {
-                    name,
-                    qualified_name,
-                    kind: SymbolKind::Method,
-                    signature,
-                    annotations,
-                    doc_comment,
-                    start_line: child.start_position().row + 1,
-                    end_line: child.end_position().row + 1,
-                    children: Vec::new(),
-                });
-            }
-            "field_declaration" | "constant_declaration" => {
-                let text = node_text(child, bytes);
-                let is_const = child.kind() == "constant_declaration"
-                    || (text.contains("static") && text.contains("final"));
-                let kind = if is_const {
-                    SymbolKind::Constant
-                } else {
-                    SymbolKind::Field
-                };
-                let annotations = extract_java_annotations(child, bytes);
-                let doc_comment = preceding_doc_comment(child, bytes);
-                // A Java field declaration can bind multiple variables. Keep
-                // shared modifiers and type, but summarize each value separately.
-                let prefix = child
-                    .child_by_field_name("declarator")
-                    .map(|first| {
-                        collapse_whitespace(
-                            std::str::from_utf8(&bytes[child.start_byte()..first.start_byte()])
-                                .unwrap_or(""),
-                        )
-                    })
-                    .unwrap_or_default();
-
-                let mut c = child.walk();
-                for sub in child.children(&mut c) {
-                    if sub.kind() == "variable_declarator" {
-                        if let Some(name_node) = sub.child_by_field_name("name") {
-                            let name = node_text(name_node, bytes).to_string();
-                            let qualified_name = qualify(parent, &name);
-                            out.push(SymbolNode {
-                                name,
-                                qualified_name,
-                                kind,
-                                signature: format!(
-                                    "{} {}",
-                                    prefix,
-                                    binding_signature(sub, sub.child_by_field_name("value"), bytes)
-                                )
-                                .trim()
-                                .to_owned(),
-                                annotations: annotations.clone(),
-                                doc_comment: doc_comment.clone(),
-                                start_line: child.start_position().row + 1,
-                                end_line: child.end_position().row + 1,
-                                children: Vec::new(),
-                            });
-                        }
-                    }
-                }
-            }
-            "enum_body" => {
-                extract_java(child, bytes, parent, imports, out);
-            }
-            "enum_body_declarations" => {
-                extract_java(child, bytes, parent, imports, out);
-            }
-            _ => {}
-        }
-    }
-}
-
-fn extract_java_annotations(node: Node<'_>, bytes: &[u8]) -> Vec<String> {
-    let mut anns = Vec::new();
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.kind() == "modifiers" {
-            let mut mc = child.walk();
-            for m in child.children(&mut mc) {
-                if matches!(m.kind(), "marker_annotation" | "annotation") {
-                    anns.push(collapse_whitespace(node_text(m, bytes)));
-                }
-            }
-        }
-    }
-    anns
-}
-
-// ============================================================================
 // Go Extraction
 // ============================================================================
 
@@ -370,6 +227,7 @@ fn extract_go(root: Node<'_>, bytes: &[u8], imports: &mut Vec<String>, out: &mut
                             _ => format!("type {name}"),
                         };
                         out.push(SymbolNode {
+                            java_method: None,
                             name: name.clone(),
                             qualified_name: name,
                             kind,
@@ -390,6 +248,7 @@ fn extract_go(root: Node<'_>, bytes: &[u8], imports: &mut Vec<String>, out: &mut
                     .unwrap_or_else(|| "<anonymous>".to_string());
                 let body = child.child_by_field_name("body");
                 out.push(SymbolNode {
+                    java_method: None,
                     name: name.clone(),
                     qualified_name: name,
                     kind: SymbolKind::Function,
@@ -412,6 +271,7 @@ fn extract_go(root: Node<'_>, bytes: &[u8], imports: &mut Vec<String>, out: &mut
                 let qualified_name = qualify(receiver_type.as_deref(), &name);
                 let body = child.child_by_field_name("body");
                 out.push(SymbolNode {
+                    java_method: None,
                     name,
                     qualified_name,
                     kind: SymbolKind::Method,
@@ -431,31 +291,53 @@ fn extract_go(root: Node<'_>, bytes: &[u8], imports: &mut Vec<String>, out: &mut
                 };
                 let doc = preceding_doc_comment(child, bytes);
                 let mut sc = child.walk();
-                for spec in child.children(&mut sc) {
-                    if matches!(spec.kind(), "const_spec" | "var_spec") {
-                        if let Some(name_node) = spec.child_by_field_name("name") {
-                            let name = node_text(name_node, bytes).to_string();
-                            out.push(SymbolNode {
-                                name: name.clone(),
-                                qualified_name: name,
-                                kind,
-                                signature: binding_signature(
-                                    spec,
-                                    spec.child_by_field_name("value"),
-                                    bytes,
-                                ),
-                                annotations: Vec::new(),
-                                doc_comment: doc.clone(),
-                                start_line: spec.start_position().row + 1,
-                                end_line: spec.end_position().row + 1,
-                                children: Vec::new(),
-                            });
+                for group in child.named_children(&mut sc) {
+                    let mut c = group.walk();
+                    if group.kind() == "var_spec_list" {
+                        for spec in group.named_children(&mut c) {
+                            go_bindings(spec, bytes, kind, &doc, out);
                         }
+                    } else {
+                        go_bindings(group, bytes, kind, &doc, out);
                     }
                 }
             }
             _ => {}
         }
+    }
+}
+
+fn go_bindings(
+    spec: Node<'_>,
+    bytes: &[u8],
+    kind: SymbolKind,
+    doc: &Option<String>,
+    out: &mut Vec<SymbolNode>,
+) {
+    if !matches!(spec.kind(), "const_spec" | "var_spec") {
+        return;
+    }
+    let mut cursor = spec.walk();
+    for id in spec
+        .children_by_field_name("name", &mut cursor)
+        .filter(|n| n.kind() == "identifier")
+    {
+        let name = node_text(id, bytes);
+        if name == "_" {
+            continue;
+        }
+        out.push(SymbolNode {
+            java_method: None,
+            name: name.into(),
+            qualified_name: name.into(),
+            kind,
+            signature: binding_signature(spec, spec.child_by_field_name("value"), bytes),
+            annotations: Vec::new(),
+            doc_comment: preceding_doc_comment(spec, bytes).or_else(|| doc.clone()),
+            start_line: spec.start_position().row + 1,
+            end_line: spec.end_position().row + 1,
+            children: vec![],
+        });
     }
 }
 
@@ -484,9 +366,17 @@ fn extract_go_struct_fields(struct_node: Node<'_>, bytes: &[u8], parent: &str) -
             let mut fc = child.walk();
             for f in child.children(&mut fc) {
                 if f.kind() == "field_declaration" {
-                    if let Some(name_node) = f.child_by_field_name("name") {
+                    let mut names = f.walk();
+                    for name_node in f
+                        .children_by_field_name("name", &mut names)
+                        .filter(|n| n.kind() == "field_identifier")
+                    {
                         let name = node_text(name_node, bytes).to_string();
+                        if name == "_" {
+                            continue;
+                        }
                         fields.push(SymbolNode {
+                            java_method: None,
                             name: name.clone(),
                             qualified_name: qualify(Some(parent), &name),
                             kind: SymbolKind::Field,
@@ -517,6 +407,7 @@ fn extract_go_interface_methods(
             if let Some(name_node) = child.child_by_field_name("name") {
                 let name = node_text(name_node, bytes).to_string();
                 methods.push(SymbolNode {
+                    java_method: None,
                     name: name.clone(),
                     qualified_name: qualify(Some(parent), &name),
                     kind: SymbolKind::Method,
@@ -551,7 +442,7 @@ fn extract_rust(
             "use_declaration" => {
                 imports.push(collapse_whitespace(node_text(child, bytes)));
             }
-            "struct_item" | "enum_item" | "trait_item" => {
+            "struct_item" | "enum_item" | "trait_item" | "type_item" => {
                 let kind = match child.kind() {
                     "enum_item" => SymbolKind::Enum,
                     "trait_item" => SymbolKind::Interface,
@@ -573,6 +464,7 @@ fn extract_rust(
                 }
 
                 out.push(SymbolNode {
+                    java_method: None,
                     name,
                     qualified_name,
                     kind,
@@ -609,6 +501,7 @@ fn extract_rust(
                 let qualified_name = qualify(parent, &name);
                 let body = child.child_by_field_name("body");
                 out.push(SymbolNode {
+                    java_method: None,
                     name,
                     qualified_name,
                     kind: if parent.is_some() {
@@ -631,6 +524,7 @@ fn extract_rust(
                     .unwrap_or_else(|| "<anonymous>".to_string());
                 let qualified_name = qualify(parent, &name);
                 out.push(SymbolNode {
+                    java_method: None,
                     name,
                     qualified_name,
                     kind: SymbolKind::Constant,
@@ -686,6 +580,7 @@ fn extract_rust_body_members(
                     .unwrap_or_else(|| "<anonymous>".to_string());
                 let body_node = child.child_by_field_name("body");
                 out.push(SymbolNode {
+                    java_method: None,
                     name: name.clone(),
                     qualified_name: qualify(Some(parent), &name),
                     kind: SymbolKind::Method,
@@ -697,13 +592,18 @@ fn extract_rust_body_members(
                     children: Vec::new(),
                 });
             }
-            "field_declaration" => {
+            "field_declaration" | "enum_variant" => {
                 if let Some(name_node) = child.child_by_field_name("name") {
                     let name = node_text(name_node, bytes).to_string();
                     out.push(SymbolNode {
+                        java_method: None,
                         name: name.clone(),
                         qualified_name: qualify(Some(parent), &name),
-                        kind: SymbolKind::Field,
+                        kind: if child.kind() == "enum_variant" {
+                            SymbolKind::Constant
+                        } else {
+                            SymbolKind::Field
+                        },
                         signature: collapse_whitespace(
                             node_text(child, bytes).trim_end_matches(','),
                         ),
@@ -741,6 +641,101 @@ fn extract_rust_attributes(node: Node<'_>, bytes: &[u8]) -> Vec<String> {
 // TypeScript / TSX / JavaScript Extraction
 // ============================================================================
 
+/// Iterative traversal for imports nested inside functions and control flow.
+fn visit_named(root: Node<'_>, mut visit: impl FnMut(Node<'_>)) {
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        if node.is_named() {
+            visit(node);
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return;
+            }
+        }
+    }
+}
+
+fn static_require(call: Node<'_>, bytes: &[u8]) -> Option<String> {
+    let function = call.child_by_field_name("function")?;
+    if function.kind() != "identifier" || node_text(function, bytes) != "require" {
+        return None;
+    }
+    let args = call.child_by_field_name("arguments")?;
+    let mut c = args.walk();
+    let mut values = args.named_children(&mut c).filter(|n| !n.is_extra());
+    let value = values.next()?;
+    if value.kind() != "string" || values.next().is_some() {
+        return None;
+    }
+    Some(format!("require({})", node_text(value, bytes)))
+}
+
+fn commonjs_export(
+    statement: Node<'_>,
+    bytes: &[u8],
+    parent: Option<&str>,
+    out: &mut Vec<SymbolNode>,
+) {
+    let Some(assign) = statement
+        .named_child(0)
+        .filter(|n| n.kind() == "assignment_expression")
+    else {
+        return;
+    };
+    let (Some(lhs), Some(rhs)) = (
+        assign.child_by_field_name("left"),
+        assign.child_by_field_name("right"),
+    ) else {
+        return;
+    };
+    if lhs.kind() != "member_expression" {
+        return;
+    }
+    let Some(object) = lhs.child_by_field_name("object") else {
+        return;
+    };
+    let owner = node_text(object, bytes)
+        .split_whitespace()
+        .collect::<String>();
+    if !matches!(owner.as_str(), "exports" | "module.exports" | "module") {
+        return;
+    }
+    let Some(prop) = lhs.child_by_field_name("property") else {
+        return;
+    };
+    let name = node_text(prop, bytes);
+    if owner == "module" && name != "exports" {
+        return;
+    }
+    let kind = match rhs.kind() {
+        "arrow_function" | "function_expression" | "generator_function" => SymbolKind::Function,
+        "class" => SymbolKind::Class,
+        _ => SymbolKind::Constant,
+    };
+    let signature = if let Some(body) = rhs.child_by_field_name("body") {
+        signature_before_body(assign, Some(body), bytes)
+    } else {
+        binding_signature(assign, Some(rhs), bytes)
+    };
+    out.push(SymbolNode {
+        java_method: None,
+        name: name.into(),
+        qualified_name: qualify(parent, &format!("{owner}.{name}")),
+        kind,
+        signature,
+        annotations: vec![],
+        doc_comment: preceding_doc_comment(statement, bytes),
+        start_line: statement.start_position().row + 1,
+        end_line: statement.end_position().row + 1,
+        children: vec![],
+    });
+}
+
 fn extract_ts_js(
     node: Node<'_>,
     bytes: &[u8],
@@ -750,11 +745,24 @@ fn extract_ts_js(
 ) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
+        if parent.is_none() && node_text(child, bytes).contains("require") {
+            visit_named(child, |n| {
+                if n.kind() == "call_expression" {
+                    if let Some(import) = static_require(n, bytes) {
+                        imports.push(import);
+                    }
+                }
+            });
+        }
         match child.kind() {
             "import_statement" => {
                 imports.push(collapse_whitespace(node_text(child, bytes)));
             }
+            "expression_statement" => commonjs_export(child, bytes, parent, out),
             "export_statement" => {
+                if child.child_by_field_name("source").is_some() {
+                    imports.push(collapse_whitespace(node_text(child, bytes)));
+                }
                 let doc = preceding_doc_comment(child, bytes);
                 let mut ec = child.walk();
                 for inner in child.children(&mut ec) {
@@ -790,6 +798,7 @@ fn extract_ts_js_decl(
                 extract_ts_js_class_members(body_node, bytes, &qualified_name, &mut children);
             }
             out.push(SymbolNode {
+                java_method: None,
                 name,
                 qualified_name,
                 kind: SymbolKind::Class,
@@ -815,6 +824,7 @@ fn extract_ts_js_decl(
                 extract_ts_js_class_members(body_node, bytes, &qualified_name, &mut children);
             }
             out.push(SymbolNode {
+                java_method: None,
                 name,
                 qualified_name,
                 kind: SymbolKind::Interface,
@@ -836,6 +846,7 @@ fn extract_ts_js_decl(
             let qualified_name = qualify(parent, &name);
             let body = node.child_by_field_name("body");
             out.push(SymbolNode {
+                java_method: None,
                 name,
                 qualified_name,
                 kind: SymbolKind::Enum,
@@ -856,6 +867,7 @@ fn extract_ts_js_decl(
                 .unwrap_or_else(|| "<anonymous>".to_string());
             let qualified_name = qualify(parent, &name);
             out.push(SymbolNode {
+                java_method: None,
                 name,
                 qualified_name,
                 kind: SymbolKind::Struct,
@@ -877,6 +889,7 @@ fn extract_ts_js_decl(
             let qualified_name = qualify(parent, &name);
             let body = node.child_by_field_name("body");
             out.push(SymbolNode {
+                java_method: None,
                 name,
                 qualified_name,
                 kind: SymbolKind::Function,
@@ -909,6 +922,7 @@ fn extract_ts_js_decl(
                     if is_fn {
                         let fn_body = value.and_then(|v| v.child_by_field_name("body"));
                         out.push(SymbolNode {
+                            java_method: None,
                             name: name.clone(),
                             qualified_name: qualify(parent, &name),
                             kind: SymbolKind::Function,
@@ -923,6 +937,7 @@ fn extract_ts_js_decl(
                         });
                     } else if is_const {
                         out.push(SymbolNode {
+                            java_method: None,
                             name: name.clone(),
                             qualified_name: qualify(parent, &name),
                             kind: SymbolKind::Constant,
@@ -973,6 +988,7 @@ fn extract_ts_js_class_members(
                     .unwrap_or_else(|| "<anonymous>".to_string());
                 let body_node = child.child_by_field_name("body");
                 out.push(SymbolNode {
+                    java_method: None,
                     name: name.clone(),
                     qualified_name: qualify(Some(parent), &name),
                     kind: SymbolKind::Method,
@@ -988,6 +1004,7 @@ fn extract_ts_js_class_members(
                 if let Some(name_node) = child.child_by_field_name("name") {
                     let name = node_text(name_node, bytes).to_string();
                     out.push(SymbolNode {
+                        java_method: None,
                         name: name.clone(),
                         qualified_name: qualify(Some(parent), &name),
                         kind: SymbolKind::Field,
@@ -1022,19 +1039,10 @@ fn extract_ts_decorators(node: Node<'_>, bytes: &[u8]) -> Vec<String> {
 // Python Extraction
 // ============================================================================
 
-fn extract_python(
-    node: Node<'_>,
-    bytes: &[u8],
-    parent: Option<&str>,
-    imports: &mut Vec<String>,
-    out: &mut Vec<SymbolNode>,
-) {
+fn extract_python(node: Node<'_>, bytes: &[u8], parent: Option<&str>, out: &mut Vec<SymbolNode>) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
-            "import_statement" | "import_from_statement" => {
-                imports.push(collapse_whitespace(node_text(child, bytes)));
-            }
             "decorated_definition" => {
                 let mut decorators = Vec::new();
                 let mut inner_def = None;
@@ -1047,19 +1055,11 @@ fn extract_python(
                     }
                 }
                 if let Some(def_node) = inner_def {
-                    extract_python_def(
-                        def_node,
-                        Some(child),
-                        decorators,
-                        bytes,
-                        parent,
-                        imports,
-                        out,
-                    );
+                    extract_python_def(def_node, Some(child), decorators, bytes, parent, out);
                 }
             }
             "class_definition" | "function_definition" => {
-                extract_python_def(child, None, Vec::new(), bytes, parent, imports, out);
+                extract_python_def(child, None, Vec::new(), bytes, parent, out);
             }
             "expression_statement" => {
                 if let Some(assign) = child.child(0) {
@@ -1072,6 +1072,7 @@ fn extract_python(
                                 }) && name.chars().any(|c| c.is_ascii_uppercase());
                                 if is_const || parent.is_some() {
                                     out.push(SymbolNode {
+                                        java_method: None,
                                         name: name.clone(),
                                         qualified_name: qualify(parent, &name),
                                         kind: if is_const {
@@ -1107,7 +1108,6 @@ fn extract_python_def(
     decorators: Vec<String>,
     bytes: &[u8],
     parent: Option<&str>,
-    imports: &mut Vec<String>,
     out: &mut Vec<SymbolNode>,
 ) {
     let span_node = outer_decorated.unwrap_or(def_node);
@@ -1132,17 +1132,12 @@ fn extract_python_def(
     let mut children = Vec::new();
     if def_node.kind() == "class_definition" {
         if let Some(body_node) = body {
-            extract_python(
-                body_node,
-                bytes,
-                Some(&qualified_name),
-                imports,
-                &mut children,
-            );
+            extract_python(body_node, bytes, Some(&qualified_name), &mut children);
         }
     }
 
     out.push(SymbolNode {
+        java_method: None,
         name,
         qualified_name,
         kind,
@@ -1201,8 +1196,9 @@ mod tests {
             ("a.py", format!("CONFIG = '{payload}'")),
         ] {
             let idx = parse_file_index(path, &source);
-            let item =
-                crate::analysis::search::find_symbol_in_file(&idx.symbols, "CONFIG").unwrap();
+            let item = crate::analysis::search::resolve_symbol(&idx, "CONFIG")
+                .unwrap()
+                .unwrap();
             assert!(
                 item.signature.contains("CONFIG") && item.signature.ends_with("= ..."),
                 "{path} {}",
@@ -1218,5 +1214,126 @@ mod tests {
         assert_eq!(fields[1].signature, "static final String CONFIG = ...");
         let small = parse_file_index("a.ts", "const PORT = 8080;");
         assert_eq!(small.symbols[0].signature, "const PORT = 8080");
+    }
+}
+
+#[cfg(test)]
+mod language_tests {
+    use super::*;
+    use crate::analysis::search::{flatten_symbols, resolve_symbol};
+
+    #[test]
+    fn grouped_go_declarations_include_each_nonblank_name() {
+        let idx = parse_file_index(
+            "a.go",
+            r#"package p
+type Point struct { X, Y int }
+var a, b int
+var (
+ c, d = 1, 2
+ e string
+)
+const (
+ A, B = 1, 2
+ _, C = 3, 4
+)
+"#,
+        );
+        let names: Vec<_> = flatten_symbols(&idx.symbols)
+            .iter()
+            .map(|s| s.qualified_name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["Point", "Point.X", "Point.Y", "a", "b", "c", "d", "e", "A", "B", "C"]
+        );
+    }
+
+    #[test]
+    fn rust_enum_variants_and_aliases_keep_module_paths() {
+        let idx = parse_file_index(
+            "lib.rs",
+            r#"
+            mod billing {
+                enum State { Pending, Paid(String), Failed { code: usize } }
+                pub type Result<T> = std::result::Result<T, State>;
+            }
+        "#,
+        );
+        for name in ["Pending", "Paid", "Failed"] {
+            let s = resolve_symbol(&idx, &format!("billing.State.{name}"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(s.kind, SymbolKind::Constant);
+        }
+        let alias = resolve_symbol(&idx, "billing.Result").unwrap().unwrap();
+        assert_eq!(alias.kind, SymbolKind::Struct);
+        assert!(alias.signature.contains("std::result::Result<T, State>"));
+    }
+
+    #[test]
+    fn typescript_barrels_and_static_commonjs_only() {
+        let ts = parse_file_index(
+            "index.ts",
+            r#"
+            export { Payment as Pay } from "./payment";
+            export type { Item } from "./types";
+            export * from "./models";
+            export { local };
+        "#,
+        );
+        assert_eq!(ts.imports.len(), 3);
+        assert!(ts.imports[0].contains("./payment"));
+        assert!(ts.imports[1].contains("./types"));
+        assert!(ts.imports[2].contains("./models"));
+        let js = parse_file_index(
+            "index.js",
+            r#"
+            // require("fake")
+            const notCode = "require('fake')";
+            const { pay } = require("./payment");
+            loader.require("ignore"); require(path);
+            exports.charge = (id) => { return hidden(id); };
+            module.exports.refund = function() { return require("./refund"); };
+            module.exports = pay;
+        "#,
+        );
+        assert_eq!(
+            js.imports,
+            ["require(\"./payment\")", "require(\"./refund\")"]
+        );
+        for key in ["exports.charge", "module.exports.refund"] {
+            let s = resolve_symbol(&js, key).unwrap().unwrap();
+            assert_eq!(s.kind, SymbolKind::Function);
+            assert!(!s.signature.contains("return"));
+        }
+        assert!(resolve_symbol(&js, "module.exports").unwrap().is_some());
+    }
+
+    #[test]
+    fn python_imports_in_control_flow_and_methods_are_collected_once() {
+        let idx = parse_file_index(
+            "service.py",
+            r#"
+import os
+class Pay:
+    def run(self):
+        if ready:
+            from .helpers import check
+        def local():
+            import billing as b
+        # import fake
+        text = "import fake"
+"#,
+        );
+        assert_eq!(
+            idx.imports,
+            [
+                "import os",
+                "from .helpers import check",
+                "import billing as b"
+            ]
+        );
+        assert_eq!(idx.symbols[0].children.len(), 1);
     }
 }

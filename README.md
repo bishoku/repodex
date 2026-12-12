@@ -135,6 +135,10 @@ curl -s -X POST http://localhost:8080/v1/code/read \
   }' | jq
 ```
 
+**Java overloads.** Use the parameter types as declared in the source, for example `PaymentService.charge(String, BigDecimal)`. You can include the package name. Omit parameter names, annotations and modifiers. Whitespace is optional. Generic arguments, arrays and varargs are supported.
+
+Single reads, batch items and history return `INVALID_INPUT` with candidate signatures and line ranges when a Java method name is ambiguous. A batch still returns the other items. The same selectors work in symbol searches. Outlines and search results retain the original `qualified_name`. For overloaded methods, `affected_symbols`, `enclosing_symbol` and `symbol_matched` include parameter types for follow-up reads. Call-site filtering is syntactic and cannot infer the runtime overload.
+
 ### 3. Repository-Wide Symbol Search (`POST /v1/code/symbols`)
 Search AST symbol definitions across all supported source files, ignoring comments and strings:
 ```bash
@@ -202,6 +206,10 @@ curl -s -X POST http://localhost:8080/v1/code/dependents \
     "path": "web/src/client.ts"
   }' | jq
 ```
+
+The import list includes TypeScript re-exports, literal CommonJS `require()` calls and local Python imports. Dependents are candidates based on import text. Dynamic module paths and transitive re-exports are not resolved.
+
+Java enum constants and Rust enum variants use `constant`, Java record components use `field`, annotation elements use `method`, and Rust type aliases use `struct` like TypeScript aliases. Go declarations expose each named field, variable and constant separately.
 
 ### 8. Native Stateless MCP Endpoint (`POST /mcp` — Protocol `2026-07-28`)
 Connect any MCP Streamable HTTP client directly to `http://localhost:8080/mcp` (strictly stateless; no session IDs required):
