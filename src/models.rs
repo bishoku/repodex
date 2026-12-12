@@ -177,8 +177,19 @@ pub struct StatusResponse {
 /// Request payload for `POST /v1/code/tree` to list repository file paths.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
 pub struct TreeRequest {
-    #[serde(flatten)]
-    pub target: RepoTarget,
+    /// Upstream project key or namespace (e.g. `"PAY"`).
+    #[schema(example = "PAY")]
+    pub project_key: String,
+
+    /// Repository slug (e.g. `"payment-gateway"`).
+    #[schema(example = "payment-gateway")]
+    pub repo_slug: String,
+
+    /// Optional Git ref (branch, tag, 40-char commit SHA, full ref, or Bitbucket PR shorthand `"pr:123"`).
+    /// Defaults to repository `HEAD` when omitted.
+    #[serde(default)]
+    #[schema(example = "main")]
+    pub git_ref: Option<String>,
 
     /// Optional directory prefix to scope the listing (e.g. `"src/main/java"`). Defaults to root `""`.
     #[serde(default)]
@@ -226,8 +237,18 @@ pub struct TreeResponse {
 /// Request payload for `POST /v1/code/outline` to extract a token-saving AST outline of a file.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
 pub struct OutlineRequest {
-    #[serde(flatten)]
-    pub target: RepoTarget,
+    /// Upstream project key or namespace (e.g. `"PAY"`).
+    #[schema(example = "PAY")]
+    pub project_key: String,
+
+    /// Repository slug (e.g. `"payment-gateway"`).
+    #[schema(example = "payment-gateway")]
+    pub repo_slug: String,
+
+    /// Optional Git ref (branch, tag, 40-char commit SHA, full ref, or Bitbucket PR shorthand `"pr:123"`).
+    #[serde(default)]
+    #[schema(example = "main")]
+    pub git_ref: Option<String>,
 
     /// Repository-relative path to the source file (e.g. `"src/services/OrderService.java"`).
     #[schema(example = "src/services/OrderService.java")]
@@ -308,8 +329,18 @@ pub struct OutlineResponse {
 /// Request payload for `POST /v1/code/read` to read a specific symbol or line range from a file.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
 pub struct ReadRequest {
-    #[serde(flatten)]
-    pub target: RepoTarget,
+    /// Upstream project key or namespace (e.g. `"PAY"`).
+    #[schema(example = "PAY")]
+    pub project_key: String,
+
+    /// Repository slug (e.g. `"payment-gateway"`).
+    #[schema(example = "payment-gateway")]
+    pub repo_slug: String,
+
+    /// Optional Git ref (branch, tag, 40-char commit SHA, full ref, or Bitbucket PR shorthand `"pr:123"`).
+    #[serde(default)]
+    #[schema(example = "main")]
+    pub git_ref: Option<String>,
 
     /// Repository-relative path to the file.
     #[schema(example = "src/services/OrderService.java")]
@@ -377,8 +408,18 @@ pub enum MatchMode {
 /// Request payload for `POST /v1/code/symbols` to search AST symbol definitions across the repository.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
 pub struct SymbolSearchRequest {
-    #[serde(flatten)]
-    pub target: RepoTarget,
+    /// Upstream project key or namespace (e.g. `"PAY"`).
+    #[schema(example = "PAY")]
+    pub project_key: String,
+
+    /// Repository slug (e.g. `"payment-gateway"`).
+    #[schema(example = "payment-gateway")]
+    pub repo_slug: String,
+
+    /// Optional Git ref (branch, tag, 40-char commit SHA, full ref, or Bitbucket PR shorthand `"pr:123"`).
+    #[serde(default)]
+    #[schema(example = "main")]
+    pub git_ref: Option<String>,
 
     /// Case-insensitive symbol name query (matches against both simple and qualified names).
     #[schema(example = "createOrder")]
@@ -466,8 +507,18 @@ pub enum UsageScopeFilter {
 /// Request payload for `POST /v1/code/usages` to find identifier or regex references across the repository.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
 pub struct UsageSearchRequest {
-    #[serde(flatten)]
-    pub target: RepoTarget,
+    /// Upstream project key or namespace (e.g. `"PAY"`).
+    #[schema(example = "PAY")]
+    pub project_key: String,
+
+    /// Repository slug (e.g. `"payment-gateway"`).
+    #[schema(example = "payment-gateway")]
+    pub repo_slug: String,
+
+    /// Optional Git ref (branch, tag, 40-char commit SHA, full ref, or Bitbucket PR shorthand `"pr:123"`).
+    #[serde(default)]
+    #[schema(example = "main")]
+    pub git_ref: Option<String>,
 
     /// Identifier or regular expression pattern to search for.
     #[schema(example = "charge")]
@@ -666,8 +717,18 @@ pub struct DiffResponse {
 /// Request payload for `POST /v1/code/history` to inspect commit history for a repo, file, or AST symbol.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
 pub struct HistoryRequest {
-    #[serde(flatten)]
-    pub target: RepoTarget,
+    /// Upstream project key or namespace (e.g. `"PAY"`).
+    #[schema(example = "PAY")]
+    pub project_key: String,
+
+    /// Repository slug (e.g. `"payment-gateway"`).
+    #[schema(example = "payment-gateway")]
+    pub repo_slug: String,
+
+    /// Optional Git ref (branch, tag, 40-char commit SHA, full ref, or Bitbucket PR shorthand `"pr:123"`).
+    #[serde(default)]
+    #[schema(example = "main")]
+    pub git_ref: Option<String>,
 
     /// Optional repository-relative file path to scope commit history.
     #[serde(default)]
@@ -746,8 +807,18 @@ pub struct ReadBatchItem {
 /// Request payload for `POST /v1/code/read_batch` to read up to 20 code segments in one round-trip.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
 pub struct ReadBatchRequest {
-    #[serde(flatten)]
-    pub target: RepoTarget,
+    /// Upstream project key or namespace (e.g. `"PAY"`).
+    #[schema(example = "PAY")]
+    pub project_key: String,
+
+    /// Repository slug (e.g. `"payment-gateway"`).
+    #[schema(example = "payment-gateway")]
+    pub repo_slug: String,
+
+    /// Optional Git ref (branch, tag, 40-char commit SHA, full ref, or Bitbucket PR shorthand `"pr:123"`).
+    #[serde(default)]
+    #[schema(example = "main")]
+    pub git_ref: Option<String>,
 
     /// List of 1 to 20 read items to fetch in a single batched call.
     pub items: Vec<ReadBatchItem>,
@@ -796,8 +867,18 @@ pub struct ReadBatchResponse {
 /// Request payload for `POST /v1/code/dependents` to find files importing a target file, module, or symbol.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
 pub struct DependentsRequest {
-    #[serde(flatten)]
-    pub target: RepoTarget,
+    /// Upstream project key or namespace (e.g. `"PAY"`).
+    #[schema(example = "PAY")]
+    pub project_key: String,
+
+    /// Repository slug (e.g. `"payment-gateway"`).
+    #[schema(example = "payment-gateway")]
+    pub repo_slug: String,
+
+    /// Optional Git ref (branch, tag, 40-char commit SHA, full ref, or Bitbucket PR shorthand `"pr:123"`).
+    #[serde(default)]
+    #[schema(example = "main")]
+    pub git_ref: Option<String>,
 
     /// Optional repository-relative path of the target file whose dependents you want to find.
     /// `repodex` derives module/stem/top-level symbol tokens from this file automatically.
@@ -844,3 +925,30 @@ pub struct DependentsResponse {
     /// Files importing the target file/module/symbol.
     pub dependents: Vec<DependentFile>,
 }
+
+macro_rules! impl_repo_target {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl $ty {
+                pub fn repo_target(&self) -> RepoTarget {
+                    RepoTarget {
+                        project_key: self.project_key.clone(),
+                        repo_slug: self.repo_slug.clone(),
+                        git_ref: self.git_ref.clone(),
+                    }
+                }
+            }
+        )+
+    };
+}
+
+impl_repo_target!(
+    TreeRequest,
+    OutlineRequest,
+    ReadRequest,
+    ReadBatchRequest,
+    SymbolSearchRequest,
+    UsageSearchRequest,
+    HistoryRequest,
+    DependentsRequest,
+);

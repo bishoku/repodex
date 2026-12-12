@@ -115,7 +115,7 @@ pub async fn get_directory_tree(
 pub async fn exec_directory_tree(state: &AppState, req: TreeRequest) -> AppResult<TreeResponse> {
     let resolved = state
         .repo_manager
-        .ensure_repo_and_resolve(&req.target)
+        .ensure_repo_and_resolve(&req.repo_target())
         .await?;
 
     let prefix = req
@@ -208,7 +208,7 @@ pub async fn exec_file_outline(
     let path = validate_repo_path(&req.path)?;
     let resolved = state
         .repo_manager
-        .ensure_repo_and_resolve(&req.target)
+        .ensure_repo_and_resolve(&req.repo_target())
         .await?;
 
     let meta = match state.repo_manager.get_file_meta(&resolved, &path).await? {
@@ -272,7 +272,7 @@ pub async fn exec_read_code_segment(state: &AppState, req: ReadRequest) -> AppRe
     let path = validate_repo_path(&req.path)?;
     let resolved = state
         .repo_manager
-        .ensure_repo_and_resolve(&req.target)
+        .ensure_repo_and_resolve(&req.repo_target())
         .await?;
 
     let meta = match state.repo_manager.get_file_meta(&resolved, &path).await? {
@@ -342,7 +342,7 @@ pub async fn exec_read_code_batch(
 
     let resolved = state
         .repo_manager
-        .ensure_repo_and_resolve(&req.target)
+        .ensure_repo_and_resolve(&req.repo_target())
         .await?;
 
     // Fetch the tree once to resolve all requested paths -> blob_shas in O(1).
@@ -542,7 +542,7 @@ pub async fn exec_search_symbols(
 
     let resolved = state
         .repo_manager
-        .ensure_repo_and_resolve(&req.target)
+        .ensure_repo_and_resolve(&req.repo_target())
         .await?;
 
     let max_bytes = state.config.max_file_bytes as u64;
@@ -685,7 +685,7 @@ pub async fn exec_find_code_usages(
 
     let resolved = state
         .repo_manager
-        .ensure_repo_and_resolve(&req.target)
+        .ensure_repo_and_resolve(&req.repo_target())
         .await?;
 
     // Fast pre-filter: run `git grep -l -I -z` natively over Git packfiles to narrow down candidate files.
@@ -1010,7 +1010,7 @@ pub async fn exec_code_history(
 
     let resolved = state
         .repo_manager
-        .ensure_repo_and_resolve(&req.target)
+        .ensure_repo_and_resolve(&req.repo_target())
         .await?;
 
     let mut symbol_matched = None;
@@ -1131,7 +1131,7 @@ pub async fn exec_find_file_dependents(
 
     let resolved = state
         .repo_manager
-        .ensure_repo_and_resolve(&req.target)
+        .ensure_repo_and_resolve(&req.repo_target())
         .await?;
 
     let mut tokens = Vec::new();

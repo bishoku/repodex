@@ -908,6 +908,34 @@ async fn test_openapi_31_healthz_auth_and_validation() {
         );
     }
 
+    let schemas = spec["components"]["schemas"].as_object().unwrap();
+    for (path_key, path_item) in paths {
+        if let Some(post_op) = path_item.get("post") {
+            let schema_ref = post_op["requestBody"]["content"]["application/json"]["schema"]
+                ["$ref"]
+                .as_str()
+                .unwrap_or_else(|| panic!("Missing requestBody $ref for {path_key}"));
+            let schema_name = schema_ref
+                .strip_prefix("#/components/schemas/")
+                .expect("valid component schema ref");
+            let schema = schemas
+                .get(schema_name)
+                .unwrap_or_else(|| panic!("Missing component schema {schema_name}"));
+            assert_eq!(
+                schema["type"], "object",
+                "OpenAPI request schema {schema_name} for {path_key} must declare unambiguous root type 'object'"
+            );
+            assert!(
+                schema.get("allOf").is_none(),
+                "OpenAPI request schema {schema_name} for {path_key} must not use top-level allOf"
+            );
+            assert!(
+                schema["properties"].is_object(),
+                "OpenAPI request schema {schema_name} for {path_key} must declare properties"
+            );
+        }
+    }
+
     // Path traversal is strictly rejected
     let (st, _, bad) = send_json(
         &app,
