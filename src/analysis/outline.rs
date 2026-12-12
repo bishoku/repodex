@@ -16,28 +16,28 @@ pub struct ParsedFileIndex {
 /// The raw Tree-sitter `Tree` is dropped before returning to keep memory usage minimal.
 pub fn parse_file_index(path: &str, source: &str) -> ParsedFileIndex {
     let lang = SupportedLanguage::from_path(path);
-    let total_lines = count_lines(source);
+    let tree = parse_tree(lang, source);
+    index_tree(lang, source, tree.as_ref())
+}
 
-    let Some(ts_lang) = lang.ts_language() else {
-        return ParsedFileIndex {
-            language: lang.as_str().to_string(),
-            total_lines,
-            imports: Vec::new(),
-            symbols: Vec::new(),
-        };
-    };
+#[cfg(test)]
+thread_local! { pub(super) static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
+pub(super) fn parse_tree(lang: SupportedLanguage, source: &str) -> Option<tree_sitter::Tree> {
     let mut parser = Parser::new();
-    if parser.set_language(&ts_lang).is_err() {
-        return ParsedFileIndex {
-            language: lang.as_str().to_string(),
-            total_lines,
-            imports: Vec::new(),
-            symbols: Vec::new(),
-        };
-    }
+    parser.set_language(&lang.ts_language()?).ok()?;
+    #[cfg(test)]
+    PARSES.set(PARSES.get() + 1);
+    parser.parse(source, None)
+}
 
-    let Some(tree) = parser.parse(source, None) else {
+pub(super) fn index_tree(
+    lang: SupportedLanguage,
+    source: &str,
+    tree: Option<&tree_sitter::Tree>,
+) -> ParsedFileIndex {
+    let total_lines = count_lines(source);
+    let Some(tree) = tree else {
         return ParsedFileIndex {
             language: lang.as_str().to_string(),
             total_lines,
@@ -62,7 +62,6 @@ pub fn parse_file_index(path: &str, source: &str) -> ParsedFileIndex {
         SupportedLanguage::PlainText => {}
     }
 
-    // `tree` is dropped here; only compact metadata is returned.
     ParsedFileIndex {
         language: lang.as_str().to_string(),
         total_lines,

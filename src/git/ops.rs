@@ -208,29 +208,6 @@ pub async fn rev_parse_commit(repo_dir: &Path, rev: &str) -> Option<String> {
     }
 }
 
-/// Update a local ref in the bare repository to point to `sha`.
-pub async fn update_ref(repo_dir: &Path, ref_name: &str, sha: &str) -> AppResult<()> {
-    let output = Command::new("git")
-        .arg("--git-dir")
-        .arg(repo_dir)
-        .arg("update-ref")
-        .arg(ref_name)
-        .arg(sha)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .await
-        .map_err(|e| AppError::Internal {
-            message: format!("Failed to update ref {ref_name}: {e}"),
-        })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(AppError::Internal {
-            message: format!("git update-ref failed: {}", stderr.trim()),
-        });
-    }
-    Ok(())
-}
-
 /// Returns true if `s` is a 40-character hexadecimal commit SHA.
 pub fn is_full_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -242,6 +219,18 @@ pub async fn list_tree_blobs(
     commit_sha: &str,
     path_prefix: Option<&str>,
 ) -> AppResult<Vec<TreeEntry>> {
+    let prefix = path_prefix
+        .map(|p| p.trim().trim_matches('/'))
+        .filter(|p| !p.is_empty());
+    list_tree_paths(repo_dir, commit_sha, prefix.as_slice()).await
+}
+
+/// An empty path list requests the full tree.
+pub(crate) async fn list_tree_paths(
+    repo_dir: &Path,
+    commit_sha: &str,
+    paths: &[&str],
+) -> AppResult<Vec<TreeEntry>> {
     let mut cmd = Command::new("git");
     cmd.arg("--git-dir")
         .arg(repo_dir)
@@ -251,11 +240,8 @@ pub async fn list_tree_blobs(
         .arg("-l")
         .arg(commit_sha);
 
-    if let Some(prefix) = path_prefix {
-        let cleaned = prefix.trim().trim_matches('/');
-        if !cleaned.is_empty() {
-            cmd.arg("--").arg(cleaned);
-        }
+    if !paths.is_empty() {
+        cmd.env("GIT_LITERAL_PATHSPECS", "1").arg("--").args(paths);
     }
 
     cmd.env("GIT_TERMINAL_PROMPT", "0");
@@ -360,6 +346,7 @@ pub async fn read_blobs_batch(
         .arg(repo_dir)
         .arg("cat-file")
         .arg("--batch")
+        .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -375,79 +362,74 @@ pub async fn read_blobs_batch(
         message: "Failed to open stdout for git cat-file --batch".to_string(),
     })?;
 
-    let shas_owned: Vec<String> = blob_shas.to_vec();
-    let writer = tokio::spawn(async move {
-        for sha in &shas_owned {
-            if stdin.write_all(sha.as_bytes()).await.is_err() {
-                break;
-            }
-            if stdin.write_all(b"\n").await.is_err() {
-                break;
-            }
+    // Drive both pipes concurrently. Dropping the writer on a read error
+    // closes stdin, and kill_on_drop covers cancellation of the request.
+    let write = async move {
+        for sha in blob_shas {
+            stdin.write_all(sha.as_bytes()).await?;
+            stdin.write_all(b"\n").await?;
         }
-        let _ = stdin.shutdown().await;
-    });
+        stdin.shutdown().await
+    };
+    let read = read_batch_output(BufReader::new(stdout), blob_shas, max_file_bytes);
+    let (_, results) = tokio::try_join!(write, read).map_err(|e| AppError::Internal {
+        message: format!("git cat-file --batch failed: {e}"),
+    })?;
+    let status = child.wait().await.map_err(|e| AppError::Internal {
+        message: format!("Failed waiting for git cat-file: {e}"),
+    })?;
+    if !status.success() {
+        return Err(AppError::Internal {
+            message: format!("git cat-file --batch exited with {status}"),
+        });
+    }
+    Ok(results)
+}
 
-    let mut reader = BufReader::new(stdout);
-    let mut results = HashMap::with_capacity(blob_shas.len());
-    let mut header_line = String::new();
-
-    for expected_sha in blob_shas {
-        header_line.clear();
-        let n = reader
-            .read_line(&mut header_line)
-            .await
-            .map_err(|e| AppError::Internal {
-                message: format!("Failed reading git cat-file --batch header: {e}"),
-            })?;
-        if n == 0 {
-            break;
-        }
-        let trimmed = header_line.trim_end_matches(['\r', '\n']);
-        if trimmed.ends_with(" missing") {
-            continue;
-        }
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.len() < 3 {
-            continue;
-        }
-        let size: usize = match parts[2].parse() {
-            Ok(s) => s,
-            Err(_) => continue,
+async fn read_batch_output(
+    mut reader: impl tokio::io::AsyncBufRead + Unpin,
+    shas: &[String],
+    max_bytes: usize,
+) -> std::io::Result<HashMap<String, Vec<u8>>> {
+    use std::io::{Error, ErrorKind};
+    let mut results = HashMap::with_capacity(shas.len());
+    let mut header = String::new();
+    for sha in shas {
+        let invalid = || {
+            Error::new(
+                ErrorKind::InvalidData,
+                format!("Invalid or missing blob for {sha}"),
+            )
         };
-
-        if size > max_file_bytes {
-            // Drain the oversized blob + trailing newline without storing it.
-            let mut remaining = size + 1;
-            let mut discard = [0u8; 8192];
-            while remaining > 0 {
-                let to_read = remaining.min(discard.len());
-                if reader.read_exact(&mut discard[..to_read]).await.is_err() {
-                    break;
-                }
-                remaining -= to_read;
-            }
-            continue;
+        header.clear();
+        reader.read_line(&mut header).await?;
+        let mut fields = header.split_whitespace();
+        if fields.next() != Some(sha.as_str()) || fields.next() != Some("blob") {
+            return Err(invalid());
         }
-
-        let mut buf = vec![0u8; size];
-        reader
-            .read_exact(&mut buf)
-            .await
-            .map_err(|e| AppError::Internal {
-                message: format!("Failed reading blob body for {expected_sha}: {e}"),
-            })?;
-        // Consume trailing LF
-        let mut lf = [0u8; 1];
-        let _ = reader.read_exact(&mut lf).await;
-
-        if !is_likely_binary(&buf) {
-            results.insert(expected_sha.clone(), buf);
+        let size: usize = fields
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(invalid)?;
+        if fields.next().is_some() {
+            return Err(invalid());
+        }
+        if size > max_bytes {
+            let mut limited = (&mut reader).take(size as u64);
+            if tokio::io::copy(&mut limited, &mut tokio::io::sink()).await? != size as u64 {
+                return Err(invalid());
+            }
+        } else {
+            let mut buf = vec![0; size];
+            reader.read_exact(&mut buf).await?;
+            if !is_likely_binary(&buf) {
+                results.insert(sha.clone(), buf);
+            }
+        }
+        if reader.read_u8().await? != b'\n' {
+            return Err(invalid());
         }
     }
-
-    let _ = writer.await;
-    let _ = child.wait().await;
     Ok(results)
 }
 
@@ -477,22 +459,16 @@ pub fn dir_size_bytes(path: &Path) -> u64 {
 }
 
 /// Fast pre-filter using `git grep` directly over the bare Git object store.
-/// Returns `Ok(Some(paths))` when `git grep` succeeded, or `Ok(None)` if the regex syntax
-/// is not supported by POSIX ERE and callers should fall back to scanning blobs in Rust.
+/// Return `None` when the query requires a Rust regex scan.
 pub async fn grep_matching_files(
     repo_dir: &Path,
     commit_sha: &str,
     query: &str,
     is_regex: bool,
 ) -> AppResult<Option<std::collections::HashSet<String>>> {
-    // Rust regex shorthands like \d, \w, \s, (?:...) are not supported by POSIX ERE; fall back cleanly.
-    if is_regex
-        && (query.contains("\\d")
-            || query.contains("\\w")
-            || query.contains("\\s")
-            || query.contains("(?:")
-            || query.contains("(?i)"))
-    {
+    // Git ERE and Rust regex differ even for valid patterns. Only prefilter
+    // literal searches (including regexes containing no metacharacters).
+    if query.contains(['\n', '\0']) || (is_regex && regex::escape(query) != query) {
         return Ok(None);
     }
 
@@ -504,12 +480,7 @@ pub async fn grep_matching_files(
         .arg("-I")
         .arg("-z");
 
-    if is_regex {
-        cmd.arg("--extended-regexp");
-    } else {
-        cmd.arg("--fixed-strings");
-    }
-
+    cmd.arg("--fixed-strings");
     cmd.arg("-e")
         .arg(query)
         .arg(commit_sha)
@@ -538,7 +509,6 @@ pub async fn grep_matching_files(
         // Exit code 1 means zero matches found.
         Some(1) => Ok(Some(std::collections::HashSet::new())),
         _ => {
-            // If regex failed in POSIX ERE, allow graceful fallback to Rust regex engine.
             if is_regex {
                 Ok(None)
             } else {
@@ -560,6 +530,8 @@ pub struct RawDiffHunk {
     pub new_lines: usize,
     pub header: String,
     pub patch: String,
+    pub removed: Vec<(usize, usize)>,
+    pub added: Vec<(usize, usize)>,
 }
 
 /// Raw parsed file diff from `git diff`.
@@ -621,6 +593,16 @@ fn parse_unified_diff(diff_text: &str) -> Vec<RawDiffFile> {
         }
     };
 
+    fn record(ranges: &mut Vec<(usize, usize)>, line: usize) {
+        if let Some((_, end)) = ranges.last_mut() {
+            if *end + 1 == line {
+                *end = line;
+                return;
+            }
+        }
+        ranges.push((line, line));
+    }
+    let (mut old, mut new) = (0, 0);
     for line in diff_text.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             flush_hunk(&mut current_file, &mut current_hunk);
@@ -667,7 +649,10 @@ fn parse_unified_diff(diff_text: &str) -> Vec<RawDiffFile> {
         if line.starts_with("@@ ") {
             flush_hunk(&mut current_file, &mut current_hunk);
             if let Some((old_start, old_lines, new_start, new_lines)) = parse_hunk_header(line) {
+                (old, new) = (old_start, new_start);
                 current_hunk = Some(RawDiffHunk {
+                    removed: Vec::new(),
+                    added: Vec::new(),
                     old_start,
                     old_lines,
                     new_start,
@@ -680,14 +665,22 @@ fn parse_unified_diff(diff_text: &str) -> Vec<RawDiffFile> {
         }
 
         if let Some(hunk) = current_hunk.as_mut() {
-            if line.starts_with('+') && !line.starts_with("+++") {
-                if let Some(f) = current_file.as_mut() {
-                    f.additions += 1;
+            match line.as_bytes().first() {
+                Some(b'+') => {
+                    file.additions += 1;
+                    record(&mut hunk.added, new);
+                    new += 1;
                 }
-            } else if line.starts_with('-') && !line.starts_with("---") {
-                if let Some(f) = current_file.as_mut() {
-                    f.deletions += 1;
+                Some(b'-') => {
+                    file.deletions += 1;
+                    record(&mut hunk.removed, old);
+                    old += 1;
                 }
+                Some(b' ') => {
+                    old += 1;
+                    new += 1;
+                }
+                _ => {} // No newline at end of file
             }
             hunk.patch.push('\n');
             hunk.patch.push_str(line);
@@ -835,4 +828,44 @@ pub async fn log_commits(
     }
 
     Ok(commits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn batch_invalid_or_partial_responses_fail_the_whole_read() {
+        let shas = ["a".to_string(), "b".to_string()];
+        for tail in [
+            "",
+            "b missing\n",
+            "c blob 1\nx\n",
+            "b tree 1\nx\n",
+            "b blob x\n",
+            "b blob 2\nx",
+            "b blob 1\nx!",
+            "b blob 9\nx",
+        ] {
+            let input = format!("a blob 1\ny\n{tail}");
+            assert!(
+                read_batch_output(input.as_bytes(), &shas, 5).await.is_err(),
+                "{tail:?}"
+            );
+        }
+        let input = "a blob 4\nabcd\nb blob 1\nx\n";
+        let blobs = read_batch_output(input.as_bytes(), &shas, 2).await.unwrap();
+        assert_eq!(blobs.len(), 1);
+        assert_eq!(blobs["b"], b"x");
+    }
+
+    #[test]
+    fn hunk_lines_with_header_like_prefixes_are_changes() {
+        let files = parse_unified_diff(
+            "diff --git a/a b/a\n@@ -1,3 +1,3 @@\n context\n---i;\n+++i;\n end\n",
+        );
+        let h = &files[0].hunks[0];
+        assert_eq!(h.added, [(2, 2)]);
+        assert_eq!(h.removed, [(2, 2)]);
+    }
 }

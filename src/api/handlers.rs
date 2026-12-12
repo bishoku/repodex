@@ -10,17 +10,17 @@ use regex::Regex;
 use utoipa::OpenApi;
 
 use crate::analysis::languages::SupportedLanguage;
-use crate::analysis::search;
+use crate::analysis::{search, ParsedFileIndex, SymbolCache};
 use crate::api::openapi::{ApiDoc, SCALAR_DOCS_HTML};
 use crate::api::AppState;
 use crate::error::{AppError, AppResult, ErrorResponse};
 use crate::git::ops;
 use crate::models::{
     validate_identifier, validate_repo_path, AddPrCommentRequest, AddPrCommentResponse,
-    DependentFile, DependentsRequest, DependentsResponse, DiffFileEntry, DiffFileStatus, DiffHunk,
-    DiffRequest, DiffResponse, GetPullRequestRequest, GetPullRequestResponse, HealthResponse,
-    HistoryRequest, HistoryResponse, ListBranchesRequest, ListBranchesResponse,
-    ListProjectsRequest, ListProjectsResponse, ListPullRequestsRequest, ListPullRequestsResponse,
+    DependentFile, DependentsRequest, DependentsResponse, DiffFileEntry, DiffHunk, DiffRequest,
+    DiffResponse, GetPullRequestRequest, GetPullRequestResponse, HealthResponse, HistoryRequest,
+    HistoryResponse, ListBranchesRequest, ListBranchesResponse, ListProjectsRequest,
+    ListProjectsResponse, ListPullRequestsRequest, ListPullRequestsResponse,
     ListRepositoriesRequest, ListRepositoriesResponse, OutlineRequest, OutlineResponse,
     OutlineSymbol, ReadBatchItemResult, ReadBatchRequest, ReadBatchResponse, ReadRequest,
     ReadResponse, StatusResponse, SymbolMatch, SymbolSearchRequest, SymbolSearchResponse,
@@ -222,7 +222,7 @@ pub async fn exec_file_outline(
         }
     };
 
-    let index = if let Some(cached) = state.symbol_cache.get(&meta.blob_sha) {
+    let index = if let Some(cached) = state.symbol_cache.get(&meta.blob_sha, &meta.path) {
         cached
     } else {
         let source = state.repo_manager.read_text_file(&resolved, &meta).await?;
@@ -511,6 +511,40 @@ pub async fn exec_read_code_batch(
 // POST /v1/code/symbols (Parallelized with Rayon)
 // ============================================================================
 
+/// Keep hits alive until the scan finishes, even if other parses evict them.
+struct ScanEntry {
+    file: ops::TreeEntry,
+    hit: Option<Arc<ParsedFileIndex>>,
+}
+
+impl ScanEntry {
+    fn prepare(files: Vec<ops::TreeEntry>, cache: &SymbolCache) -> (Vec<Self>, Vec<String>) {
+        let mut missing = HashSet::new();
+        let entries = files
+            .into_iter()
+            .map(|file| {
+                let hit = cache.get(&file.blob_sha, &file.path);
+                if hit.is_none() {
+                    missing.insert(file.blob_sha.clone());
+                }
+                Self { file, hit }
+            })
+            .collect();
+        (entries, missing.into_iter().collect())
+    }
+
+    fn index(
+        &self,
+        cache: &SymbolCache,
+        blobs: &HashMap<String, Vec<u8>>,
+    ) -> Option<Arc<ParsedFileIndex>> {
+        self.hit.clone().or_else(|| {
+            let source = String::from_utf8_lossy(blobs.get(&self.file.blob_sha)?);
+            Some(cache.get_or_parse(&self.file.blob_sha, &self.file.path, &source))
+        })
+    }
+}
+
 /// Search AST symbol definitions across all supported source files in the repository, ignoring comments and strings.
 #[utoipa::path(
     post,
@@ -561,13 +595,8 @@ pub async fn exec_search_symbols(
         })
         .collect();
 
-    let mut missing_shas_set = HashSet::new();
-    for entry in &candidate_entries {
-        if state.symbol_cache.get(&entry.blob_sha).is_none() {
-            missing_shas_set.insert(entry.blob_sha.clone());
-        }
-    }
-    let missing_shas: Vec<String> = missing_shas_set.into_iter().collect();
+    let (candidate_entries, missing_shas) =
+        ScanEntry::prepare(candidate_entries, &state.symbol_cache);
     let fetched_blobs = state
         .repo_manager
         .read_blobs_batch(&resolved, &missing_shas)
@@ -580,16 +609,11 @@ pub async fn exec_search_symbols(
     let mut all_matches: Vec<SymbolMatch> = tokio::task::spawn_blocking(move || {
         candidate_entries
             .par_iter()
-            .flat_map_iter(|entry| {
-                let index = if let Some(cached) = cache.get(&entry.blob_sha) {
-                    cached
-                } else if let Some(bytes) = fetched_blobs.get(&entry.blob_sha) {
-                    let source = String::from_utf8_lossy(bytes);
-                    cache.get_or_parse(&entry.blob_sha, &entry.path, &source)
-                } else {
+            .flat_map_iter(|item| {
+                let entry = &item.file;
+                let Some(index) = item.index(&cache, &fetched_blobs) else {
                     return Vec::new();
                 };
-
                 search::flatten_symbols(&index.symbols)
                     .into_iter()
                     .filter(|sym| {
@@ -740,39 +764,38 @@ pub async fn exec_find_code_usages(
     let cache = Arc::clone(&state.symbol_cache);
     let scope_filter = req.scope_filter;
 
-    let mut all_usages = tokio::task::spawn_blocking(move || {
-        candidate_entries
+    let (total_matches, all_usages) = tokio::task::spawn_blocking(move || {
+        let query = search::UsageQuery {
+            regex: &regex,
+            is_regex: req.is_regex,
+            scope: scope_filter,
+            limit,
+        };
+        let mut hits: Vec<_> = candidate_entries
             .par_iter()
-            .flat_map_iter(|entry| {
-                let Some(bytes) = fetched_blobs.get(&entry.blob_sha) else {
-                    return Vec::new();
-                };
-                let source = String::from_utf8_lossy(bytes);
-                if !regex.is_match(&source) {
-                    return Vec::new();
-                }
-                let index = cache.get_or_parse(&entry.blob_sha, &entry.path, &source);
-                search::find_usages_in_file(
-                    &entry.path,
-                    &source,
-                    &index.symbols,
-                    &regex,
-                    scope_filter,
-                    context_lines,
-                )
+            .filter_map(|entry| {
+                let source = String::from_utf8_lossy(fetched_blobs.get(&entry.blob_sha)?);
+                let lines = query.scan(&cache, &entry.blob_sha, &entry.path, &source)?;
+                Some((entry, lines))
             })
-            .collect::<Vec<_>>()
+            .collect();
+        hits.sort_unstable_by_key(|(entry, _)| &entry.path);
+        let total = hits.iter().map(|(_, lines)| lines.total).sum::<usize>();
+        let mut usages = Vec::with_capacity(limit.min(total));
+        for (entry, lines) in hits {
+            if usages.len() == limit {
+                break;
+            }
+            let source = String::from_utf8_lossy(&fetched_blobs[&entry.blob_sha]);
+            usages.extend(lines.render(&entry.path, &source, context_lines, limit - usages.len()));
+        }
+        (total, usages)
     })
     .await
     .map_err(|e| AppError::Internal {
         message: format!("Usage search task failed: {e}"),
     })?;
-
-    all_usages.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
-
-    let total_matches = all_usages.len();
     let truncated = total_matches > limit;
-    all_usages.truncate(limit);
 
     Ok(UsageSearchResponse {
         resolved_commit: resolved.resolved_commit,
@@ -896,52 +919,47 @@ pub async fn exec_code_diff(state: &AppState, req: DiffRequest) -> AppResult<Dif
     let truncated = total_files > limit_files;
     filtered.truncate(limit_files);
 
-    // Fetch AST symbols for changed files (head commit for Added/Modified/Renamed, base commit for Deleted).
-    let head_tree = ops::list_tree_blobs(&resolved.repo_path, &resolved.head_commit, None).await?;
-    let head_map: HashMap<String, ops::TreeEntry> =
-        head_tree.into_iter().map(|e| (e.path.clone(), e)).collect();
-
-    let has_deleted = filtered
-        .iter()
-        .any(|f| matches!(f.status, DiffFileStatus::Deleted));
-    let base_map: HashMap<String, ops::TreeEntry> = if has_deleted {
-        ops::list_tree_blobs(&resolved.repo_path, &resolved.base_commit, None)
-            .await?
-            .into_iter()
-            .map(|e| (e.path.clone(), e))
-            .collect()
-    } else {
-        HashMap::new()
-    };
-
-    let max_bytes = state.config.max_file_bytes as u64;
-    let mut shas_to_fetch = HashSet::new();
-    let mut file_blob_meta: HashMap<String, ops::TreeEntry> = HashMap::new();
-
-    for f in &filtered {
-        if !SupportedLanguage::from_path(&f.path).is_ast_supported() {
-            continue;
-        }
-        let entry = match f.status {
-            DiffFileStatus::Deleted => base_map.get(&f.path),
-            _ => head_map.get(&f.path),
-        };
-        if let Some(meta) = entry {
-            if meta.size_bytes.map(|s| s <= max_bytes).unwrap_or(true) {
-                if state.symbol_cache.get(&meta.blob_sha).is_none() {
-                    shas_to_fetch.insert(meta.blob_sha.clone());
+    // Match deletions against the old path (also for renames) and additions
+    // against the new path. Only retain metadata needed by the selected files.
+    let mut scans = Vec::new();
+    for (old, commit) in [
+        (true, &resolved.base_commit),
+        (false, &resolved.head_commit),
+    ] {
+        let wanted: Vec<_> = filtered
+            .iter()
+            .filter_map(|f| {
+                if old && f.deletions > 0 {
+                    Some(f.old_path.as_deref().unwrap_or(&f.path))
+                } else if !old && f.additions > 0 {
+                    Some(f.path.as_str())
+                } else {
+                    None
                 }
-                file_blob_meta.insert(f.path.clone(), meta.clone());
-            }
+            })
+            .filter(|path| SupportedLanguage::from_path(path).is_ast_supported())
+            .collect();
+        if !wanted.is_empty() {
+            let files = ops::list_tree_paths(&resolved.repo_path, commit, &wanted).await?;
+            scans.extend(
+                files
+                    .into_iter()
+                    .filter(|f| {
+                        wanted.contains(&f.path.as_str())
+                            && f.size_bytes
+                                .is_none_or(|size| size <= state.config.max_file_bytes as u64)
+                    })
+                    .map(|file| (old, file)),
+            );
         }
     }
-
-    let sha_list: Vec<String> = shas_to_fetch.into_iter().collect();
+    let (sides, entries): (Vec<_>, Vec<_>) = scans.into_iter().unzip();
+    let (entries, missing) = ScanEntry::prepare(entries, &state.symbol_cache);
     let fetched_blobs = ops::read_blobs_batch(
         state.repo_manager.config(),
         &resolved.repo_path,
         &resolved.remote_url,
-        &sha_list,
+        &missing,
         state.config.max_file_bytes,
     )
     .await?;
@@ -950,39 +968,42 @@ pub async fn exec_code_diff(state: &AppState, req: DiffRequest) -> AppResult<Dif
     let include_patch = req.include_patch;
 
     let files: Vec<DiffFileEntry> = tokio::task::spawn_blocking(move || {
+        let mut base = HashMap::new();
+        let mut head = HashMap::new();
+        for (old, entry) in sides.into_iter().zip(entries) {
+            let map = if old { &mut base } else { &mut head };
+            map.insert(entry.file.path.clone(), entry);
+        }
         filtered
             .into_par_iter()
             .map(|raw| {
-                let symbols = file_blob_meta.get(&raw.path).and_then(|meta| {
-                    if let Some(cached) = cache.get(&meta.blob_sha) {
-                        Some(cached)
-                    } else {
-                        fetched_blobs.get(&meta.blob_sha).map(|bytes| {
-                            let source = String::from_utf8_lossy(bytes);
-                            cache.get_or_parse(&meta.blob_sha, &raw.path, &source)
-                        })
-                    }
-                });
-
+                let before = base
+                    .get(raw.old_path.as_ref().unwrap_or(&raw.path))
+                    .and_then(|e| e.index(&cache, &fetched_blobs));
+                let after = head
+                    .get(&raw.path)
+                    .and_then(|e| e.index(&cache, &fetched_blobs));
                 let mut file_affected = Vec::new();
                 let hunks: Vec<DiffHunk> = raw
                     .hunks
                     .into_iter()
                     .map(|h| {
-                        let affected = if let Some(ref idx) = symbols {
-                            let (start, len) = match raw.status {
-                                DiffFileStatus::Deleted => (h.old_start, h.old_lines),
-                                _ => (h.new_start, h.new_lines),
-                            };
-                            if start > 0 {
-                                let end = start.saturating_add(len.saturating_sub(1));
-                                search::find_symbols_overlapping_range(&idx.symbols, start, end)
-                            } else {
-                                Vec::new()
+                        let mut affected = Vec::new();
+                        for (idx, changes) in
+                            [(before.as_ref(), &h.removed), (after.as_ref(), &h.added)]
+                        {
+                            if let Some(index) = idx {
+                                for &(start, end) in changes {
+                                    affected.extend(search::find_symbols_overlapping_range(
+                                        &index.symbols,
+                                        start,
+                                        end,
+                                    ));
+                                }
                             }
-                        } else {
-                            Vec::new()
-                        };
+                        }
+                        affected.sort();
+                        affected.dedup();
                         file_affected.extend(affected.iter().cloned());
                         DiffHunk {
                             old_start: h.old_start,
@@ -1095,7 +1116,7 @@ pub async fn exec_code_history(
                     "Field 'symbol_name' must not be empty when provided.",
                 ));
             }
-            let index = if let Some(cached) = state.symbol_cache.get(&meta.blob_sha) {
+            let index = if let Some(cached) = state.symbol_cache.get(&meta.blob_sha, &meta.path) {
                 cached
             } else {
                 let source = state.repo_manager.read_text_file(&resolved, &meta).await?;
@@ -1253,7 +1274,7 @@ pub async fn exec_find_file_dependents(
                 return Err(path_not_found_with_suggestions(state, &resolved, p).await);
             }
         };
-        let index = if let Some(cached) = state.symbol_cache.get(&meta.blob_sha) {
+        let index = if let Some(cached) = state.symbol_cache.get(&meta.blob_sha, &meta.path) {
             cached
         } else {
             let source = state.repo_manager.read_text_file(&resolved, &meta).await?;
@@ -1300,13 +1321,8 @@ pub async fn exec_find_file_dependents(
         })
         .collect();
 
-    let mut missing_shas_set = HashSet::new();
-    for entry in &candidate_entries {
-        if state.symbol_cache.get(&entry.blob_sha).is_none() {
-            missing_shas_set.insert(entry.blob_sha.clone());
-        }
-    }
-    let missing_shas: Vec<String> = missing_shas_set.into_iter().collect();
+    let (candidate_entries, missing_shas) =
+        ScanEntry::prepare(candidate_entries, &state.symbol_cache);
     let fetched_blobs = state
         .repo_manager
         .read_blobs_batch(&resolved, &missing_shas)
@@ -1318,15 +1334,9 @@ pub async fn exec_find_file_dependents(
     let mut dependents: Vec<DependentFile> = tokio::task::spawn_blocking(move || {
         candidate_entries
             .par_iter()
-            .filter_map(|entry| {
-                let index = if let Some(cached) = cache.get(&entry.blob_sha) {
-                    cached
-                } else {
-                    let bytes = fetched_blobs.get(&entry.blob_sha)?;
-                    let source = String::from_utf8_lossy(bytes);
-                    cache.get_or_parse(&entry.blob_sha, &entry.path, &source)
-                };
-
+            .filter_map(|item| {
+                let entry = &item.file;
+                let index = item.index(&cache, &fetched_blobs)?;
                 let matched_imports: Vec<String> = index
                     .imports
                     .iter()
@@ -1391,7 +1401,7 @@ async fn resolve_read_slice(
             ));
         }
 
-        let index = if let Some(cached) = symbol_cache.get(blob_sha) {
+        let index = if let Some(cached) = symbol_cache.get(blob_sha, path) {
             cached
         } else {
             let path_clone = path.to_string();
@@ -1755,4 +1765,27 @@ pub async fn exec_add_pull_request_comment(
         req.path = Some(validate_repo_path(p)?);
     }
     state.bitbucket.add_pull_request_comment(&req).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepared_scan_keeps_hits_after_cache_is_replaced() {
+        let cache = SymbolCache::new(1);
+        let file = ops::TreeEntry {
+            path: "a.rs".into(),
+            blob_sha: "abc".into(),
+            size_bytes: None,
+        };
+        cache.get_or_parse("abc", "a.rs", "fn charge() {}");
+        let (items, missing) = ScanEntry::prepare(vec![file], &cache);
+        assert!(missing.is_empty());
+        drop(cache);
+        let index = items[0]
+            .index(&SymbolCache::new(1), &HashMap::new())
+            .unwrap();
+        assert_eq!(index.symbols[0].name, "charge");
+    }
 }

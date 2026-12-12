@@ -357,13 +357,6 @@ impl RepoManager {
         // Execute upstream fetch.
         ops::fetch_refspec(&self.config, repo_path, remote_url, &upstream_refspec).await?;
 
-        // For default HEAD fetch, persist FETCH_HEAD into refs/remotes/origin/HEAD for future TTL hits.
-        if raw_ref.is_none() {
-            if let Some(fetch_sha) = ops::rev_parse_commit(repo_path, "FETCH_HEAD").await {
-                let _ = ops::update_ref(repo_path, "refs/remotes/origin/HEAD", &fetch_sha).await;
-            }
-        }
-
         // Refresh disk usage and sync timestamp.
         let new_size = tokio::task::spawn_blocking({
             let p = repo_path.to_path_buf();
@@ -780,12 +773,8 @@ fn build_ref_resolution_plan(raw_ref: Option<&str>) -> AppResult<(String, String
     let Some(r) = raw_ref else {
         return Ok((
             "HEAD".to_string(),
-            "HEAD".to_string(),
-            vec![
-                "refs/remotes/origin/HEAD".to_string(),
-                "FETCH_HEAD".to_string(),
-                "HEAD".to_string(),
-            ],
+            "+HEAD:refs/repodex/default".to_string(),
+            vec!["refs/repodex/default".to_string(), "HEAD".to_string()],
         ));
     };
 

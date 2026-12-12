@@ -2,14 +2,12 @@ use std::sync::Arc;
 
 use moka::sync::Cache;
 
-use crate::analysis::outline::{self, ParsedFileIndex};
+use super::languages::SupportedLanguage;
+use super::outline::{self, ParsedFileIndex};
 
-/// Bounded in-memory LRU cache mapping Git `blob_sha` -> compact `ParsedFileIndex`.
-///
-/// Keying by `blob_sha` ensures unchanged files across branches/commits are parsed at most once,
-/// while raw Tree-sitter `Tree` objects are dropped immediately after extraction.
+/// Identical bytes can have different grammars (including plain text).
 pub struct SymbolCache {
-    inner: Cache<String, Arc<ParsedFileIndex>>,
+    inner: Cache<(String, SupportedLanguage), Arc<ParsedFileIndex>>,
 }
 
 impl SymbolCache {
@@ -19,18 +17,56 @@ impl SymbolCache {
         }
     }
 
-    /// Look up a cached `ParsedFileIndex` by `blob_sha` without reading the blob.
-    pub fn get(&self, blob_sha: &str) -> Option<Arc<ParsedFileIndex>> {
-        self.inner.get(blob_sha)
+    pub fn get(&self, blob_sha: &str, path: &str) -> Option<Arc<ParsedFileIndex>> {
+        self.inner
+            .get(&(blob_sha.to_owned(), SupportedLanguage::from_path(path)))
     }
 
-    /// Return the cached `ParsedFileIndex` for `blob_sha`, or parse `source` and cache it.
+    /// A filtered usage scan already needs a syntax tree. Reuse it on a cache miss.
+    pub(super) fn index_tree(
+        &self,
+        sha: &str,
+        lang: SupportedLanguage,
+        source: &str,
+        tree: Option<&tree_sitter::Tree>,
+    ) -> Arc<ParsedFileIndex> {
+        self.inner.get_with((sha.to_owned(), lang), || {
+            Arc::new(outline::index_tree(lang, source, tree))
+        })
+    }
+
     pub fn get_or_parse(&self, blob_sha: &str, path: &str, source: &str) -> Arc<ParsedFileIndex> {
-        if let Some(cached) = self.inner.get(blob_sha) {
-            return cached;
-        }
-        let parsed = Arc::new(outline::parse_file_index(path, source));
-        self.inner.insert(blob_sha.to_string(), Arc::clone(&parsed));
-        parsed
+        self.inner.get_with(
+            (blob_sha.to_owned(), SupportedLanguage::from_path(path)),
+            || Arc::new(outline::parse_file_index(path, source)),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_parses_share_one_result_per_grammar() {
+        let cache = Arc::new(SymbolCache::new(10));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let source = "fn charge() {}";
+        assert!(cache
+            .get_or_parse("abc", "a.txt", source)
+            .symbols
+            .is_empty());
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let (cache, barrier) = (cache.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    cache.get_or_parse("abc", "a.rs", source)
+                })
+            })
+            .collect();
+        let shared: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(shared[0].symbols[0].name, "charge");
+        assert!(shared.iter().all(|idx| Arc::ptr_eq(idx, &shared[0])));
     }
 }
