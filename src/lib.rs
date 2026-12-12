@@ -1,5 +1,6 @@
 pub mod analysis;
 pub mod api;
+pub mod bitbucket;
 pub mod config;
 pub mod error;
 pub mod git;

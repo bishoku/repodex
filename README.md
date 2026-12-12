@@ -30,7 +30,7 @@ flowchart LR
 - **Transparent lazy clone & singleflight sync:** No `initialize` endpoint. Concurrent requests for the same repo/ref coalesce into a single upstream `git clone`/`git fetch`, gated by `SYNC_TTL_SECONDS`. 40-char commit SHAs already present locally skip upstream fetches completely.
 - **Disk budget & idle LRU eviction:** Enforces `MAX_DISK_BUDGET_BYTES`. Evicts oldest bare repos idle for at least `IDLE_EVICTION_SECONDS` (default 30 min); returns `503 Service Unavailable` with `Retry-After` if all cached repos are actively leased.
 - **`blob_sha`-keyed Tree-sitter cache & `git grep` + Rayon acceleration:** Parses Java, Go, Rust, TypeScript/TSX, JavaScript, and Python in parallel across CPU cores (with seamless plain-text fallback for `.yaml`, `.md`, `.sql`, etc.), pre-filters `/v1/code/usages` natively via `git grep` over packfiles, caches compact `SymbolNode` hierarchies by Git `blob_sha`, and drops raw AST trees immediately.
-- **OpenAPI 3.1 + Native Stateless MCP (`2026-07-28`):** Live OpenAPI 3.1 spec at `/openapi.json`, interactive Scalar docs at `/docs`, and a built-in **stateless Streamable HTTP MCP endpoint** at `POST /mcp` exposing all 9 read-only tools directly to MCP clients with zero external gateway required.
+- **OpenAPI 3.1 + Native Stateless MCP (`2026-07-28` via `rmcp`):** Live acyclic OpenAPI 3.1 spec at `/openapi.json`, interactive Scalar docs at `/docs`, and a built-in **stateless Streamable HTTP MCP endpoint** at `POST /mcp` exposing all 15 tools (9 code intelligence + 6 Bitbucket DC SCM/PR workflow tools) directly to MCP clients.
 
 ---
 
@@ -100,6 +100,8 @@ curl http://localhost:8080/openapi.json
 | `MAX_FILE_BYTES` | `524288` (512 KiB) | Partial-clone blob limit and max single file size |
 | `SYMBOL_CACHE_MAX_ENTRIES` | `20000` | Max parsed `blob_sha` symbol tables in RAM |
 | `API_AUTH_TOKEN` | *(empty)* | If set, requires `Authorization: Bearer <token>` on all routes except `/healthz` |
+| `ENABLE_WRITE_TOOLS` | `false` | Set `true` to enable `POST /v1/pr/comment` (`add_pull_request_comment`) |
+| `BITBUCKET_API_BASE_URL` | *(defaults to `GIT_BASE_URL`)* | Optional override when Bitbucket REST API URL differs from Git clone host |
 | `LOG_FORMAT` | `pretty` | `pretty` or `json` structured logging |
 
 ---

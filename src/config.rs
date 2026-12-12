@@ -27,6 +27,8 @@ pub struct Config {
     pub host: String,
     pub port: u16,
     pub git_base_url: String,
+    /// Optional separate base URL for Bitbucket DC REST API (defaults to `git_base_url`).
+    pub bitbucket_api_base_url: Option<String>,
     pub git_url_template: String,
     pub git_auth_token: Option<String>,
     pub git_auth_scheme: GitAuthScheme,
@@ -38,6 +40,8 @@ pub struct Config {
     pub max_file_bytes: usize,
     pub symbol_cache_max_entries: u64,
     pub api_auth_token: Option<String>,
+    /// Enable write/mutation tools such as `add_pull_request_comment` (default: `false`).
+    pub enable_write_tools: bool,
 }
 
 impl fmt::Debug for Config {
@@ -46,6 +50,7 @@ impl fmt::Debug for Config {
             .field("host", &self.host)
             .field("port", &self.port)
             .field("git_base_url", &self.git_base_url)
+            .field("bitbucket_api_base_url", &self.bitbucket_api_base_url)
             .field("git_url_template", &self.git_url_template)
             .field(
                 "git_auth_token",
@@ -63,6 +68,7 @@ impl fmt::Debug for Config {
                 "api_auth_token",
                 &self.api_auth_token.as_ref().map(|_| "<redacted>"),
             )
+            .field("enable_write_tools", &self.enable_write_tools)
             .finish()
     }
 }
@@ -73,6 +79,7 @@ impl Default for Config {
             host: "0.0.0.0".to_string(),
             port: 8080,
             git_base_url: "https://bitbucket.example.com".to_string(),
+            bitbucket_api_base_url: None,
             git_url_template: "{base_url}/scm/{project}/{repo}.git".to_string(),
             git_auth_token: None,
             git_auth_scheme: GitAuthScheme::Bearer,
@@ -84,6 +91,7 @@ impl Default for Config {
             max_file_bytes: 524_288, // 512 KiB
             symbol_cache_max_entries: 20_000,
             api_auth_token: None,
+            enable_write_tools: false,
         }
     }
 }
@@ -104,6 +112,8 @@ impl Config {
         if let Some(v) = non_empty_env("GIT_BASE_URL") {
             cfg.git_base_url = v.trim_end_matches('/').to_string();
         }
+        cfg.bitbucket_api_base_url =
+            non_empty_env("BITBUCKET_API_BASE_URL").map(|v| v.trim_end_matches('/').to_string());
         if let Some(v) = non_empty_env("GIT_URL_TEMPLATE") {
             cfg.git_url_template = v;
         }
@@ -141,6 +151,10 @@ impl Config {
                 .map_err(|e| format!("Invalid SYMBOL_CACHE_MAX_ENTRIES '{v}': {e}"))?;
         }
         cfg.api_auth_token = non_empty_env("API_AUTH_TOKEN");
+        if let Some(v) = non_empty_env("ENABLE_WRITE_TOOLS") {
+            cfg.enable_write_tools =
+                matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+        }
 
         Ok(cfg)
     }
@@ -151,6 +165,14 @@ impl Config {
             .replace("{base_url}", self.git_base_url.trim_end_matches('/'))
             .replace("{project}", project_key)
             .replace("{repo}", repo_slug)
+    }
+
+    /// Returns the base URL to use for Bitbucket Data Center REST API calls.
+    pub fn bitbucket_rest_base_url(&self) -> &str {
+        self.bitbucket_api_base_url
+            .as_deref()
+            .unwrap_or(&self.git_base_url)
+            .trim_end_matches('/')
     }
 
     /// Returns true if the remote URL uses HTTP/HTTPS (as opposed to local `file://` or paths).

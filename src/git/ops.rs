@@ -735,14 +735,48 @@ fn parse_range_pair(s: &str) -> Option<(usize, usize)> {
     }
 }
 
-/// Inspect commit history for a commit, optional file path, or exact line range (`git log -L`).
+/// Compute `git merge-base <base> <head>` for accurate 3-dot PR diffs.
+pub async fn merge_base(repo_dir: &Path, base_commit: &str, head_commit: &str) -> Option<String> {
+    let output = Command::new("git")
+        .arg("--git-dir")
+        .arg(repo_dir)
+        .arg("merge-base")
+        .arg(base_commit)
+        .arg(head_commit)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if is_full_sha(&sha) {
+        Some(sha)
+    } else {
+        None
+    }
+}
+
+/// Resolve the first parent commit (`<sha>^`) for single-commit diffs.
+pub async fn first_parent_commit(repo_dir: &Path, commit_sha: &str) -> Option<String> {
+    rev_parse_commit(repo_dir, &format!("{commit_sha}^")).await
+}
+
+/// Inspect commit history for a commit, optional base range (`base..head`), optional file path, or exact line range (`git log -L`).
 pub async fn log_commits(
     repo_dir: &Path,
+    base_commit: Option<&str>,
     commit_sha: &str,
     path: Option<&str>,
     line_range: Option<(usize, usize)>,
     limit: usize,
 ) -> AppResult<Vec<crate::models::CommitHistoryEntry>> {
+    let rev_spec = match base_commit {
+        Some(base) => format!("{base}..{commit_sha}"),
+        None => commit_sha.to_string(),
+    };
+
     let mut cmd = Command::new("git");
     cmd.arg("--git-dir")
         .arg(repo_dir)
@@ -754,11 +788,11 @@ pub async fn log_commits(
         cmd.arg("--no-patch")
             .arg("-L")
             .arg(format!("{start},{end}:{p}"))
-            .arg(commit_sha);
+            .arg(&rev_spec);
     } else if let Some(p) = path {
-        cmd.arg("--follow").arg(commit_sha).arg("--").arg(p);
+        cmd.arg("--follow").arg(&rev_spec).arg("--").arg(p);
     } else {
-        cmd.arg(commit_sha);
+        cmd.arg(&rev_spec);
     }
 
     cmd.env("GIT_TERMINAL_PROMPT", "0");

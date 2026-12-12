@@ -18,6 +18,7 @@ services:
       MAX_FILE_BYTES: "${MAX_FILE_BYTES:-524288}"
       SYMBOL_CACHE_MAX_ENTRIES: "${SYMBOL_CACHE_MAX_ENTRIES:-20000}"
       API_AUTH_TOKEN: "${API_AUTH_TOKEN:-}"
+      ENABLE_WRITE_TOOLS: "${ENABLE_WRITE_TOOLS:-false}"
       LOG_FORMAT: "${LOG_FORMAT:-json}"
     volumes:
       - repodex_data:/data

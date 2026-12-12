@@ -1,6 +1,6 @@
 [package]
 name = "repodex"
-version = "0.1.4"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Stateless Git & Tree-sitter code intelligence REST API for AI coding agents"
@@ -19,6 +19,7 @@ globset = "0.4"
 moka = { version = "0.12", features = ["sync"] }
 rayon = "1"
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rmcp = { version = "3.13", features = ["server", "transport-streamable-http-server"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }

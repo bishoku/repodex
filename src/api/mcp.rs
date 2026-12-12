@@ -2,21 +2,78 @@ use std::sync::Arc;
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::model::{
+    CallToolResult, GetPromptRequestParams, GetPromptResponse, GetPromptResult, Implementation,
+    ListPromptsResult, ListResourcesResult, PaginatedRequestParams, Prompt, PromptArgument,
+    PromptMessage, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+    ResourceContents, Role, ServerCapabilities, ServerConfig,
+};
+use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
-use rmcp::{tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler};
+use rmcp::{tool, tool_handler, tool_router, ErrorData as McpError, RoleServer, ServerHandler};
 use serde::Serialize;
 
 use crate::api::handlers;
 use crate::api::AppState;
 use crate::error::AppResult;
 use crate::models::{
-    DependentsRequest, DiffRequest, HistoryRequest, OutlineRequest, ReadBatchRequest, ReadRequest,
-    SymbolSearchRequest, TreeRequest, UsageSearchRequest,
+    AddPrCommentRequest, DependentsRequest, DiffRequest, GetPullRequestRequest, HistoryRequest,
+    ListBranchesRequest, ListProjectsRequest, ListPullRequestsRequest, ListRepositoriesRequest,
+    OutlineRequest, ReadBatchRequest, ReadRequest, SymbolSearchRequest, TreeRequest,
+    UsageSearchRequest,
 };
 
-const SERVER_INSTRUCTIONS: &str = "Stateless Git & Tree-sitter code intelligence server. Always pass the returned `resolved_commit` SHA as `git_ref` in follow-up calls for deterministic, zero-fetch reads. Use `get_file_outline` before `read_code_segment` or `read_code_batch` to minimize token usage.";
+const PLAYBOOK_URI: &str = "repodex://playbook/workflows";
+
+const SERVER_INSTRUCTIONS: &str = r#"repodex is a stateless Git & Tree-sitter code intelligence server for remote repositories (optimized for Bitbucket Data Center). Follow these rules to maximize accuracy while minimizing token usage and latency:
+
+1. PIN COMMITS: Every code tool returns `resolved_commit` (or `head_commit` in `get_code_diff`). Pass that 40-char SHA as `git_ref` in follow-up calls for deterministic, 0 ms zero-fetch reads.
+2. NEVER DUMP WHOLE FILES BLINDLY: Call `get_file_outline` first to inspect classes, functions, signatures, and line ranges (~90% fewer tokens). Then read only what you need.
+3. BATCH READS: When reading multiple symbols or file segments, use `read_code_batch` (up to 20 items in one call) instead of repeated `read_code_segment` calls.
+4. PR REVIEW WORKFLOW:
+   - Unknown PR? Call `list_pull_requests` (and `list_projects` / `list_repositories` if repo coordinates are unknown).
+   - Call `get_pull_request(include_comments: true)` to understand PR intent, reviewers, and existing review comments (never duplicate an already-raised comment).
+   - Call `get_code_diff(head_ref: "pr:<id>")` — omit `base_ref`; repodex auto-resolves the PR target branch and computes a merge-base diff enriched with `affected_symbols`.
+   - Use `read_code_batch` to read the modified symbols and helpers.
+   - Run impact analysis on changed public APIs with `find_code_usages(scope_filter: "call_sites_only")` and `find_file_dependents`.
+   - Before suggesting removal of non-obvious logic, check `get_code_history(path, symbol_name)` for historical context.
+   - Post findings via `add_pull_request_comment` only if requested and enabled on the server.
+5. EVIDENCE ONLY: Cite exact `path:line` references from code you actually read. Read the `repodex://playbook/workflows` resource for detailed recipes."#;
+
+const PLAYBOOK_MARKDOWN: &str = r#"# repodex Agent Playbook
+
+## Core Principles
+- **Zero-checkout bare Git:** All refs (`main`, `feature/x`, `pr:42`, 40-char SHAs) can be queried concurrently without conflicts.
+- **Deterministic pinning:** After your first call, always pass `resolved_commit` (or `head_commit`) as `git_ref` so subsequent reads skip upstream `git fetch` and stay on a consistent snapshot.
+- **Token budget discipline:** Prefer `get_directory_tree` -> `get_file_outline` -> `read_code_batch` over sequential full-file reads.
+
+## Recommended Tool Chains
+
+### 1. Pull Request Review
+1. `list_pull_requests(project_key, repo_slug, state: "OPEN")` (if PR ID is not given)
+2. `get_pull_request(project_key, repo_slug, pr_id, include_comments: true)` — read title, description, reviewers, and existing comments so you do not repeat prior feedback.
+3. `get_code_diff(project_key, repo_slug, head_ref: "pr:<id>")` — omit `base_ref`; repodex auto-resolves the target branch via Bitbucket DC and computes an AST-enriched merge-base diff (`affected_symbols`). Use `include_patch: false` first on large PRs.
+4. `read_code_batch(project_key, repo_slug, git_ref: "<head_commit>", items: [...])` — fetch full bodies of modified symbols in one round-trip.
+5. `find_code_usages(query, git_ref: "<head_commit>", scope_filter: "call_sites_only")` — verify all callers of modified methods/functions remain valid.
+6. `find_file_dependents(path, git_ref: "<head_commit>")` — check cross-file import impact.
+7. `get_code_history(path, symbol_name, git_ref: "<head_commit>")` — inspect commit rationale before questioning defensive checks.
+8. `add_pull_request_comment(...)` — post concise general or inline (`path`, `line`, `line_type`) review feedback (requires `ENABLE_WRITE_TOOLS=true`).
+
+### 2. Single Commit Inspection
+- Call `get_code_diff(project_key, repo_slug, head_ref: "<40-char-sha>")` without `base_ref` — repodex automatically diffs against `<sha>^`.
+
+### 3. Codebase Exploration & Architecture Discovery
+1. `list_projects` -> `list_repositories` -> `list_branches` (no cloning required).
+2. `get_directory_tree(max_depth: 4)` to map the repository layout.
+3. `search_symbols(query, kinds: ["class", "interface", "struct", "function"])` to locate entry points without comment/string noise.
+4. `get_file_outline(path)` to inspect structure before `read_code_batch`.
+
+## Error Handling Hints
+- `SYMBOL_NOT_FOUND` / `PATH_NOT_FOUND`: Check the `suggestion` field for closest Levenshtein matches or call `get_file_outline` / `get_directory_tree`.
+- `DISK_BUDGET_EXHAUSTED` (HTTP 503): Respect `retry_after_seconds` before retrying.
+- `WRITE_TOOLS_DISABLED` (HTTP 403): Server is in read-only mode; present review comments in your response instead of calling `add_pull_request_comment`.
+"#;
 
 /// Official `rmcp` MCP server wrapping `repodex`'s code intelligence handlers.
 #[derive(Clone)]
@@ -203,14 +260,309 @@ impl RepodexMcpServer {
     ) -> Result<CallToolResult, McpError> {
         to_tool_result(handlers::exec_find_file_dependents(&self.state, req).await)
     }
+
+    #[tool(
+        name = "list_projects",
+        description = "List accessible Bitbucket Data Center projects (with optional name_filter) for repository discovery.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn list_projects(
+        &self,
+        Parameters(req): Parameters<ListProjectsRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        to_tool_result(handlers::exec_list_projects(&self.state, req).await)
+    }
+
+    #[tool(
+        name = "list_repositories",
+        description = "List repositories in a Bitbucket project (or across all accessible projects) with optional name_filter.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn list_repositories(
+        &self,
+        Parameters(req): Parameters<ListRepositoriesRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        to_tool_result(handlers::exec_list_repositories(&self.state, req).await)
+    }
+
+    #[tool(
+        name = "list_branches",
+        description = "List branches in a Bitbucket repository without cloning it to disk.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn list_branches(
+        &self,
+        Parameters(req): Parameters<ListBranchesRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        to_tool_result(handlers::exec_list_branches(&self.state, req).await)
+    }
+
+    #[tool(
+        name = "list_pull_requests",
+        description = "List pull requests for a Bitbucket repository (compact summary: id, title, state, author, from_branch, to_branch).",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn list_pull_requests(
+        &self,
+        Parameters(req): Parameters<ListPullRequestsRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        to_tool_result(handlers::exec_list_pull_requests(&self.state, req).await)
+    }
+
+    #[tool(
+        name = "get_pull_request",
+        description = "Fetch pull request metadata (title, description, source/target refs, reviewers) and optional filtered review comments (strips noisy RESCOPED/OPENED events).",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn get_pull_request(
+        &self,
+        Parameters(req): Parameters<GetPullRequestRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        to_tool_result(handlers::exec_get_pull_request(&self.state, req).await)
+    }
+
+    #[tool(
+        name = "add_pull_request_comment",
+        description = "Post a general, reply, or inline (file + line) review comment on a Bitbucket pull request. Requires ENABLE_WRITE_TOOLS=true on the server.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn add_pull_request_comment(
+        &self,
+        Parameters(req): Parameters<AddPrCommentRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        to_tool_result(handlers::exec_add_pull_request_comment(&self.state, req).await)
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for RepodexMcpServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("repodex", env!("CARGO_PKG_VERSION")))
-            .with_instructions(SERVER_INSTRUCTIONS)
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_prompts()
+                .enable_resources()
+                .build(),
+        )
+        .with_server_info(Implementation::new("repodex", env!("CARGO_PKG_VERSION")))
+        .with_instructions(SERVER_INSTRUCTIONS)
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        let mut resource = Resource::new(PLAYBOOK_URI, "repodex-agent-playbook");
+        resource.title = Some("repodex Agent Workflow Playbook".to_string());
+        resource.description = Some(
+            "Best-practice tool chains, token-saving strategies, and error-handling guidance for AI coding agents using repodex."
+                .to_string(),
+        );
+        resource.mime_type = Some("text/markdown".to_string());
+        Ok(ListResourcesResult::with_all_items(vec![resource]))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        if request.uri == PLAYBOOK_URI {
+            Ok(ReadResourceResult::new(vec![ResourceContents::text(
+                PLAYBOOK_MARKDOWN,
+                PLAYBOOK_URI,
+            )])
+            .into())
+        } else {
+            Err(McpError::resource_not_found(
+                format!("Unknown resource URI: {}", request.uri),
+                None,
+            ))
+        }
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, McpError> {
+        let prompts = vec![
+            Prompt::new(
+                "review_pull_request",
+                Some("Thorough, token-efficient pull request review using AST diffs, batched symbol reads, call-site impact analysis, and symbol history."),
+                Some(vec![
+                    PromptArgument::new("project_key")
+                        .with_description("Upstream project key (e.g. 'PAY').")
+                        .with_required(true),
+                    PromptArgument::new("repo_slug")
+                        .with_description("Repository slug (e.g. 'payment-gateway').")
+                        .with_required(true),
+                    PromptArgument::new("pr_id")
+                        .with_description("Numeric pull request ID (e.g. '42').")
+                        .with_required(true),
+                ]),
+            ),
+            Prompt::new(
+                "analyze_change_impact",
+                Some("Trace call sites, cross-file import dependents, and commit history for a symbol or file before refactoring."),
+                Some(vec![
+                    PromptArgument::new("project_key")
+                        .with_description("Upstream project key.")
+                        .with_required(true),
+                    PromptArgument::new("repo_slug")
+                        .with_description("Repository slug.")
+                        .with_required(true),
+                    PromptArgument::new("symbol_or_path")
+                        .with_description("Target symbol name or repository-relative file path.")
+                        .with_required(true),
+                    PromptArgument::new("git_ref")
+                        .with_description("Optional branch, commit SHA, or 'pr:<id>' (defaults to HEAD).")
+                        .with_required(false),
+                ]),
+            ),
+            Prompt::new(
+                "explore_repository",
+                Some("Produce a concise architectural overview of a repository using directory trees, symbol search, and AST outlines."),
+                Some(vec![
+                    PromptArgument::new("project_key")
+                        .with_description("Upstream project key.")
+                        .with_required(true),
+                    PromptArgument::new("repo_slug")
+                        .with_description("Repository slug.")
+                        .with_required(true),
+                    PromptArgument::new("git_ref")
+                        .with_description("Optional branch, commit SHA, or 'pr:<id>' (defaults to HEAD).")
+                        .with_required(false),
+                ]),
+            ),
+        ];
+        Ok(ListPromptsResult::with_all_items(prompts))
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, McpError> {
+        let args = request.arguments.unwrap_or_default();
+        let required_arg = |key: &str| -> Result<String, McpError> {
+            args.get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    McpError::invalid_params(
+                        format!("Missing required prompt argument '{key}'"),
+                        None,
+                    )
+                })
+        };
+
+        match request.name.as_str() {
+            "review_pull_request" => {
+                let project = required_arg("project_key")?;
+                let repo = required_arg("repo_slug")?;
+                let pr_id = required_arg("pr_id")?;
+                let text = format!(
+                    "Review Pull Request #{pr_id} in {project}/{repo} using repodex tools:\n\
+                     1. Call `get_pull_request(project_key: \"{project}\", repo_slug: \"{repo}\", pr_id: {pr_id}, include_comments: true)` to read the PR description, reviewers, and existing comments (do not duplicate prior feedback).\n\
+                     2. Call `get_code_diff(project_key: \"{project}\", repo_slug: \"{repo}\", head_ref: \"pr:{pr_id}\")` (omit `base_ref`) and record `head_commit` to pin as `git_ref` in all follow-up calls.\n\
+                     3. Use `read_code_batch` to read the full bodies of `affected_symbols` and related helpers.\n\
+                     4. For modified public functions/methods, run `find_code_usages(scope_filter: \"call_sites_only\")` and `find_file_dependents` to verify no callers or contracts are broken.\n\
+                     5. When questioning non-obvious logic, check `get_code_history(path, symbol_name)`.\n\
+                     6. Present: (a) 2-3 sentence summary, (b) findings ranked by severity (BLOCKER / HIGH / MEDIUM / NIT) with exact `file:line` citations and concrete fixes, (c) call-site impact summary, and (d) recommendation (APPROVE / REQUEST_CHANGES / COMMENT)."
+                );
+                Ok(
+                    GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
+                        .with_description("Structured PR review workflow using repodex")
+                        .into(),
+                )
+            }
+            "analyze_change_impact" => {
+                let project = required_arg("project_key")?;
+                let repo = required_arg("repo_slug")?;
+                let target = required_arg("symbol_or_path")?;
+                let git_ref_note = args
+                    .get("git_ref")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|r| format!(" at ref `{r}`"))
+                    .unwrap_or_default();
+                let text = format!(
+                    "Perform a change-impact analysis for `{target}` in {project}/{repo}{git_ref_note}:\n\
+                     1. Locate the symbol or file via `search_symbols` / `get_file_outline` and pin `resolved_commit` as `git_ref`.\n\
+                     2. Find all invocation sites with `find_code_usages(scope_filter: \"call_sites_only\")` and non-comment references with `code_only`.\n\
+                     3. Discover importing files with `find_file_dependents`.\n\
+                     4. Inspect recent commit rationale with `get_code_history`.\n\
+                     5. Summarize blast radius, affected callers/files, and safe refactoring steps with exact `file:line` references."
+                );
+                Ok(
+                    GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
+                        .with_description("Change-impact analysis workflow using repodex")
+                        .into(),
+                )
+            }
+            "explore_repository" => {
+                let project = required_arg("project_key")?;
+                let repo = required_arg("repo_slug")?;
+                let git_ref_note = args
+                    .get("git_ref")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|r| format!(" at ref `{r}`"))
+                    .unwrap_or_default();
+                let text = format!(
+                    "Produce a concise architectural overview of {project}/{repo}{git_ref_note}:\n\
+                     1. Call `get_directory_tree(project_key: \"{project}\", repo_slug: \"{repo}\", max_depth: 4)` and pin `resolved_commit`.\n\
+                     2. Identify main modules/services and call `get_file_outline` on key entry points.\n\
+                     3. Use `read_code_batch` only on critical orchestration symbols.\n\
+                     4. Summarize architecture, core modules, data flow, and key entry points with `file:line` citations."
+                );
+                Ok(
+                    GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
+                        .with_description(
+                            "Repository architectural exploration workflow using repodex",
+                        )
+                        .into(),
+                )
+            }
+            other => Err(McpError::invalid_params(
+                format!("Unknown prompt: '{other}'"),
+                None,
+            )),
+        }
     }
 }
 

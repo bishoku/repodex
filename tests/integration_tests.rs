@@ -901,6 +901,12 @@ async fn test_openapi_31_healthz_auth_and_validation() {
         "/v1/code/diff",
         "/v1/code/history",
         "/v1/code/dependents",
+        "/v1/scm/projects",
+        "/v1/scm/repos",
+        "/v1/scm/branches",
+        "/v1/pr/list",
+        "/v1/pr/get",
+        "/v1/pr/comment",
     ] {
         assert!(
             paths.contains_key(expected),
@@ -1200,7 +1206,7 @@ async fn send_mcp_json(
                 }
                 if let Some(n) = v
                     .get("params")
-                    .and_then(|p| p.get("name"))
+                    .and_then(|p| p.get("name").or_else(|| p.get("uri")))
                     .and_then(Value::as_str)
                 {
                     builder = builder.header("Mcp-Name", n);
@@ -1311,9 +1317,15 @@ async fn test_stateless_mcp_streamable_http_2026_07_28() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(list_res["result"]["resultType"], "complete");
     let tools = list_res["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 15);
+    let write_tool = tools
+        .iter()
+        .find(|t| t["name"] == "add_pull_request_comment")
+        .expect("add_pull_request_comment tool should exist");
+    assert_eq!(write_tool["annotations"]["readOnlyHint"], false);
     assert!(tools
         .iter()
+        .filter(|t| t["name"] != "add_pull_request_comment")
         .all(|t| t["annotations"]["readOnlyHint"] == true));
 
     // 4. Modern 2026-07-28 `tools/call` -> get_code_diff returns resultType: "complete", structuredContent & isError: false
@@ -1372,5 +1384,423 @@ async fn test_stateless_mcp_streamable_http_2026_07_28() {
     assert_eq!(
         err_call["result"]["structuredContent"]["error_code"],
         "SYMBOL_NOT_FOUND"
+    );
+
+    // 6. Prompts (`prompts/list` & `prompts/get`)
+    let (st, _, prompts_res) = send_mcp_json(
+        &app,
+        "POST",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "prompts/list",
+            "params": { "_meta": meta_2026 }
+        })),
+        Some("2026-07-28"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "prompts_res={prompts_res}");
+    assert_eq!(prompts_res["result"]["resultType"], "complete");
+    assert_eq!(
+        prompts_res["result"]["prompts"].as_array().unwrap().len(),
+        3
+    );
+
+    let (st, _, prompt_get) = send_mcp_json(
+        &app,
+        "POST",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "prompts/get",
+            "params": {
+                "name": "review_pull_request",
+                "arguments": {
+                    "project_key": "PAY",
+                    "repo_slug": "payment-gateway",
+                    "pr_id": "42"
+                },
+                "_meta": meta_2026
+            }
+        })),
+        Some("2026-07-28"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "prompt_get={prompt_get}");
+    assert_eq!(prompt_get["result"]["resultType"], "complete");
+    assert!(prompt_get["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("pr:42"));
+
+    // 7. Resources (`resources/list` & `resources/read`)
+    let (st, _, resources_res) = send_mcp_json(
+        &app,
+        "POST",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "resources/list",
+            "params": { "_meta": meta_2026 }
+        })),
+        Some("2026-07-28"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "resources_res={resources_res}");
+    assert_eq!(resources_res["result"]["resultType"], "complete");
+    assert_eq!(
+        resources_res["result"]["resources"][0]["uri"],
+        "repodex://playbook/workflows"
+    );
+
+    let (st, _, read_res) = send_mcp_json(
+        &app,
+        "POST",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "resources/read",
+            "params": {
+                "uri": "repodex://playbook/workflows",
+                "_meta": meta_2026
+            }
+        })),
+        Some("2026-07-28"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "read_res={read_res}");
+    assert_eq!(read_res["result"]["resultType"], "complete");
+    assert!(read_res["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("repodex Agent Playbook"));
+}
+
+// ============================================================================
+// 9. Phase 2: Bitbucket DC REST API, Auto-Base PR Diff, Commit Diff & Write Guard
+// ============================================================================
+
+async fn spawn_mock_bitbucket_server(main_sha: String, pr_sha: String) -> String {
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+
+    let main_sha_pr = main_sha.clone();
+    let pr_sha_pr = pr_sha.clone();
+    let main_sha_br = main_sha.clone();
+    let pr_sha_br = pr_sha.clone();
+
+    let mock_app = Router::new()
+        .route(
+            "/rest/api/1.0/projects",
+            get(|| async {
+                Json(json!({
+                    "isLastPage": true,
+                    "values": [
+                        { "key": "PAY", "name": "Payments Platform", "description": "Core payment services" }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/rest/api/1.0/projects/PAY/repos",
+            get(|| async {
+                Json(json!({
+                    "isLastPage": true,
+                    "values": [
+                        {
+                            "slug": "payment-gateway",
+                            "name": "Payment Gateway",
+                            "description": "Gateway API",
+                            "defaultBranch": "main",
+                            "project": { "key": "PAY" }
+                        }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/rest/api/1.0/projects/PAY/repos/payment-gateway/branches",
+            get(move || {
+                let m = main_sha_br.clone();
+                let p = pr_sha_br.clone();
+                async move {
+                    Json(json!({
+                        "isLastPage": true,
+                        "values": [
+                            { "id": "refs/heads/main", "displayId": "main", "latestCommit": m, "isDefault": true },
+                            { "id": "refs/heads/feature/v2", "displayId": "feature/v2", "latestCommit": p, "isDefault": false }
+                        ]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/rest/api/1.0/projects/PAY/repos/payment-gateway/pull-requests",
+            get(|| async {
+                Json(json!({
+                    "isLastPage": true,
+                    "values": [
+                        {
+                            "id": 42,
+                            "title": "Validate positive charge amount",
+                            "state": "OPEN",
+                            "updatedDate": 1700000000000_i64,
+                            "author": { "user": { "displayName": "Alice Dev" } },
+                            "fromRef": { "displayId": "feature/v2" },
+                            "toRef": { "displayId": "main" },
+                            "properties": { "commentCount": 2 }
+                        }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/rest/api/1.0/projects/PAY/repos/payment-gateway/pull-requests/42",
+            get(move || {
+                let m = main_sha_pr.clone();
+                let p = pr_sha_pr.clone();
+                async move {
+                    Json(json!({
+                        "id": 42,
+                        "title": "Validate positive charge amount",
+                        "description": "Adds positive amount guard and V2Feature.",
+                        "state": "OPEN",
+                        "author": { "user": { "displayName": "Alice Dev" } },
+                        "fromRef": { "displayId": "feature/v2", "latestCommit": p },
+                        "toRef": { "displayId": "main", "latestCommit": m },
+                        "reviewers": [
+                            { "user": { "displayName": "Bob Reviewer" }, "status": "APPROVED" }
+                        ]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/rest/api/1.0/projects/PAY/repos/payment-gateway/pull-requests/42/activities",
+            get(|| async {
+                Json(json!({
+                    "isLastPage": true,
+                    "values": [
+                        { "action": "RESCOPED" },
+                        { "action": "OPENED" },
+                        {
+                            "action": "COMMENTED",
+                            "commentAnchor": {
+                                "path": "src/main/java/com/example/PaymentService.java",
+                                "line": 20
+                            },
+                            "comment": {
+                                "id": 101,
+                                "text": "Please also guard against null amount.",
+                                "author": { "displayName": "Bob Reviewer" },
+                                "createdDate": 1700000001000_i64,
+                                "state": "OPEN",
+                                "comments": [
+                                    {
+                                        "id": 102,
+                                        "text": "Good catch, will add null check.",
+                                        "author": { "displayName": "Alice Dev" },
+                                        "createdDate": 1700000002000_i64
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/rest/api/1.0/projects/PAY/repos/payment-gateway/pull-requests/42/comments",
+            post(|Json(body): Json<Value>| async move {
+                Json(json!({
+                    "id": 205,
+                    "text": body["text"].as_str().unwrap_or("")
+                }))
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn test_phase2_bitbucket_discovery_pr_workflows_and_auto_base_diff() {
+    let upstream = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let bare_upstream = create_multilang_upstream_repo(upstream.path(), "PAY", "payment-gateway");
+
+    let main_sha = run_git(&bare_upstream, &["rev-parse", "refs/heads/main"]);
+    let pr_sha = run_git(&bare_upstream, &["rev-parse", "refs/pull-requests/42/from"]);
+    let mock_bb_url = spawn_mock_bitbucket_server(main_sha.clone(), pr_sha.clone()).await;
+
+    // 1. Default config (`enable_write_tools = false`)
+    let mut cfg = test_config(upstream.path(), data.path());
+    cfg.bitbucket_api_base_url = Some(mock_bb_url.clone());
+    let state = AppState::new(cfg).unwrap();
+    let app = build_router(state);
+
+    // Discovery: projects, repos, branches
+    let (st, _, projects) =
+        send_json(&app, "POST", "/v1/scm/projects", Some(json!({})), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(projects["projects"][0]["key"], "PAY");
+
+    let (st, _, repos) = send_json(
+        &app,
+        "POST",
+        "/v1/scm/repos",
+        Some(json!({ "project_key": "PAY" })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(repos["repositories"][0]["repo_slug"], "payment-gateway");
+
+    let (st, _, branches) = send_json(
+        &app,
+        "POST",
+        "/v1/scm/branches",
+        Some(json!({ "project_key": "PAY", "repo_slug": "payment-gateway" })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(branches["count"], 2);
+
+    // PR list & PR get (with include_comments: true filtering out RESCOPED/OPENED noise)
+    let (st, _, prs) = send_json(
+        &app,
+        "POST",
+        "/v1/pr/list",
+        Some(json!({ "project_key": "PAY", "repo_slug": "payment-gateway" })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(prs["pull_requests"][0]["id"], 42);
+
+    let (st, _, pr_detail) = send_json(
+        &app,
+        "POST",
+        "/v1/pr/get",
+        Some(json!({
+            "project_key": "PAY",
+            "repo_slug": "payment-gateway",
+            "pr_id": 42,
+            "include_comments": true
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pr_detail["to_branch"], "main");
+    assert_eq!(pr_detail["reviewers"][0]["status"], "APPROVED");
+    // Only the 2 flattened comments should appear (RESCOPED/OPENED stripped!)
+    let comments = pr_detail["comments"].as_array().unwrap();
+    assert_eq!(comments.len(), 2);
+    assert_eq!(comments[0]["id"], 101);
+    assert_eq!(comments[1]["parent_id"], 101);
+
+    // Auto-base PR diff: omit `base_ref`, pass ONLY `head_ref: "pr:42"`!
+    let (st, _, pr_diff) = send_json(
+        &app,
+        "POST",
+        "/v1/code/diff",
+        Some(json!({
+            "project_key": "PAY",
+            "repo_slug": "payment-gateway",
+            "head_ref": "pr:42",
+            "include_patch": false
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pr_diff["base_commit"], main_sha);
+    assert_eq!(pr_diff["head_commit"], pr_sha);
+    assert_eq!(pr_diff["total_files"], 2);
+
+    // Single-commit diff: omit `base_ref`, pass ONLY 40-char commit SHA!
+    let (st, _, commit_diff) = send_json(
+        &app,
+        "POST",
+        "/v1/code/diff",
+        Some(json!({
+            "project_key": "PAY",
+            "repo_slug": "payment-gateway",
+            "head_ref": pr_sha,
+            "include_patch": false
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(commit_diff["base_commit"], main_sha);
+    assert_eq!(commit_diff["total_files"], 2);
+
+    // PR commit history with auto-base (`git_ref: "pr:42"`, no `base_ref`) -> only 1 PR commit!
+    let (st, _, pr_hist) = send_json(
+        &app,
+        "POST",
+        "/v1/code/history",
+        Some(json!({
+            "project_key": "PAY",
+            "repo_slug": "payment-gateway",
+            "git_ref": "pr:42"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pr_hist["commits"].as_array().unwrap().len(), 1);
+
+    // Write tool guard: posting a comment returns 403 WRITE_TOOLS_DISABLED when disabled
+    let (st, _, forbidden) = send_json(
+        &app,
+        "POST",
+        "/v1/pr/comment",
+        Some(json!({
+            "project_key": "PAY",
+            "repo_slug": "payment-gateway",
+            "pr_id": 42,
+            "text": "Looks great!"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(forbidden["error_code"], "WRITE_TOOLS_DISABLED");
+
+    // 2. With `enable_write_tools = true`, inline comment succeeds
+    let mut write_cfg = test_config(upstream.path(), data.path());
+    write_cfg.bitbucket_api_base_url = Some(mock_bb_url);
+    write_cfg.enable_write_tools = true;
+    let write_app = build_router(AppState::new(write_cfg).unwrap());
+
+    let (st, _, created) = send_json(
+        &write_app,
+        "POST",
+        "/v1/pr/comment",
+        Some(json!({
+            "project_key": "PAY",
+            "repo_slug": "payment-gateway",
+            "pr_id": 42,
+            "text": "Consider adding a null check.",
+            "path": "src/main/java/com/example/PaymentService.java",
+            "line": 20,
+            "line_type": "ADDED"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(created["id"], 205);
+    assert_eq!(
+        created["path"],
+        "src/main/java/com/example/PaymentService.java"
     );
 }

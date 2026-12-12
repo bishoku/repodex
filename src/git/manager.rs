@@ -614,12 +614,14 @@ impl RepoManager {
 
     /// Ensure the bare repository is present and resolve both `base_ref` and `head_ref`
     /// under a single read lock for diff operations.
+    /// When `use_merge_base` is true (e.g. PR diffs), narrows `base_commit` to `git merge-base`.
     pub async fn ensure_repo_and_resolve_pair(
         &self,
         project_key: &str,
         repo_slug: &str,
         base_ref: Option<&str>,
         head_ref: &str,
+        use_merge_base: bool,
     ) -> AppResult<ResolvedDiffRepos> {
         let base_target = RepoTarget {
             project_key: project_key.to_string(),
@@ -646,13 +648,79 @@ impl RepoManager {
             )
             .await?;
 
+        let effective_base = if use_merge_base {
+            ops::merge_base(
+                &resolved_base.repo_path,
+                &resolved_base.resolved_commit,
+                &head_commit,
+            )
+            .await
+            .unwrap_or(resolved_base.resolved_commit)
+        } else {
+            resolved_base.resolved_commit
+        };
+
         Ok(ResolvedDiffRepos {
             repo_path: resolved_base.repo_path,
             remote_url: resolved_base.remote_url,
-            base_commit: resolved_base.resolved_commit,
+            base_commit: effective_base,
             head_commit,
             _read_guard: resolved_base._read_guard,
         })
+    }
+
+    /// Resolve a single commit SHA and its first parent (`<sha>^`) for single-commit diffs.
+    pub async fn ensure_repo_and_resolve_single_commit_diff(
+        &self,
+        project_key: &str,
+        repo_slug: &str,
+        commit_sha: &str,
+    ) -> AppResult<ResolvedDiffRepos> {
+        let target = RepoTarget {
+            project_key: project_key.to_string(),
+            repo_slug: repo_slug.to_string(),
+            git_ref: Some(commit_sha.to_string()),
+        };
+        let resolved = self.ensure_repo_and_resolve(&target).await?;
+        let parent = ops::first_parent_commit(&resolved.repo_path, &resolved.resolved_commit)
+            .await
+            .ok_or_else(|| AppError::RefNotFound {
+                message: format!(
+                    "Commit '{}' has no parent commit (root commit cannot be diffed without base_ref).",
+                    resolved.resolved_commit
+                ),
+                suggestion: Some(
+                    "Provide an explicit base_ref or inspect files via POST /v1/code/tree."
+                        .to_string(),
+                ),
+            })?;
+
+        Ok(ResolvedDiffRepos {
+            repo_path: resolved.repo_path,
+            remote_url: resolved.remote_url,
+            base_commit: parent,
+            head_commit: resolved.resolved_commit,
+            _read_guard: resolved._read_guard,
+        })
+    }
+
+    /// Resolve an additional ref on an already-locked `ResolvedRepo`.
+    pub async fn resolve_additional_ref(
+        &self,
+        project_key: &str,
+        repo_slug: &str,
+        resolved: &ResolvedRepo,
+        git_ref: &str,
+    ) -> AppResult<String> {
+        let key = RepoKey::new(project_key, repo_slug);
+        self.resolve_git_ref(
+            &key,
+            &resolved.repo_path,
+            &resolved.remote_url,
+            Some(git_ref),
+            false,
+        )
+        .await
     }
 
     /// Fast `git grep` pre-filter returning repository-relative paths containing `query`.
@@ -686,16 +754,18 @@ impl RepoManager {
         .await
     }
 
-    /// Fetch commit history for a commit, optional file path, or exact line range.
+    /// Fetch commit history for a commit, optional base range, optional file path, or exact line range.
     pub async fn log_commits(
         &self,
         resolved: &ResolvedRepo,
+        base_commit: Option<&str>,
         path: Option<&str>,
         line_range: Option<(usize, usize)>,
         limit: usize,
     ) -> AppResult<Vec<crate::models::CommitHistoryEntry>> {
         ops::log_commits(
             &resolved.repo_path,
+            base_commit,
             &resolved.resolved_commit,
             path,
             line_range,

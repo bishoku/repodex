@@ -16,14 +16,16 @@ use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::analysis::SymbolCache;
+use crate::bitbucket::BitbucketClient;
 use crate::config::Config;
 use crate::git::RepoManager;
 
-/// Shared application state injected into Axum handlers.
+/// Shared application state injected into Axum handlers and the `rmcp` server.
 pub struct AppState {
     pub config: Arc<Config>,
     pub repo_manager: Arc<RepoManager>,
     pub symbol_cache: Arc<SymbolCache>,
+    pub bitbucket: Arc<BitbucketClient>,
     pub started_at: Instant,
 }
 
@@ -32,10 +34,12 @@ impl AppState {
         let config = Arc::new(config);
         let repo_manager = Arc::new(RepoManager::new(Arc::clone(&config))?);
         let symbol_cache = Arc::new(SymbolCache::new(config.symbol_cache_max_entries));
+        let bitbucket = Arc::new(BitbucketClient::new(Arc::clone(&config))?);
         Ok(Arc::new(Self {
             config,
             repo_manager,
             symbol_cache,
+            bitbucket,
             started_at: Instant::now(),
         }))
     }
@@ -52,6 +56,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/docs", get(handlers::docs_ui))
         .nest_service("/mcp", mcp_service)
         .route("/v1/status", get(handlers::get_status))
+        // Code intelligence endpoints (local bare Git + Tree-sitter)
         .route("/v1/code/tree", post(handlers::get_directory_tree))
         .route("/v1/code/outline", post(handlers::get_file_outline))
         .route("/v1/code/read", post(handlers::read_code_segment))
@@ -61,6 +66,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/code/diff", post(handlers::get_code_diff))
         .route("/v1/code/history", post(handlers::get_code_history))
         .route("/v1/code/dependents", post(handlers::find_file_dependents))
+        // Bitbucket DC discovery & PR workflow endpoints
+        .route("/v1/scm/projects", post(handlers::list_projects))
+        .route("/v1/scm/repos", post(handlers::list_repositories))
+        .route("/v1/scm/branches", post(handlers::list_branches))
+        .route("/v1/pr/list", post(handlers::list_pull_requests))
+        .route("/v1/pr/get", post(handlers::get_pull_request))
+        .route("/v1/pr/comment", post(handlers::add_pull_request_comment))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             auth::bearer_auth_middleware,

@@ -17,5 +17,6 @@ data:
   SYNC_TTL_SECONDS: "60"
   MAX_FILE_BYTES: "524288"
   SYMBOL_CACHE_MAX_ENTRIES: "20000"
+  ENABLE_WRITE_TOOLS: "false"
   LOG_FORMAT: "json"
   RUST_LOG: "repodex=info,tower_http=info"

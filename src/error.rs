@@ -80,6 +80,12 @@ pub enum AppError {
     #[error("Unauthorized: {message}")]
     Unauthorized { message: String },
 
+    #[error("Write tools disabled: {message}")]
+    WriteToolsDisabled {
+        message: String,
+        suggestion: Option<String>,
+    },
+
     #[error("Internal error: {message}")]
     Internal { message: String },
 }
@@ -103,6 +109,7 @@ impl AppError {
             Self::UpstreamGitError { .. } => StatusCode::BAD_GATEWAY,
             Self::InvalidInput { .. } => StatusCode::BAD_REQUEST,
             Self::Unauthorized { .. } => StatusCode::UNAUTHORIZED,
+            Self::WriteToolsDisabled { .. } => StatusCode::FORBIDDEN,
             Self::Internal { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -118,6 +125,7 @@ impl AppError {
             Self::UpstreamGitError { .. } => "UPSTREAM_GIT_ERROR",
             Self::InvalidInput { .. } => "INVALID_INPUT",
             Self::Unauthorized { .. } => "UNAUTHORIZED",
+            Self::WriteToolsDisabled { .. } => "WRITE_TOOLS_DISABLED",
             Self::Internal { .. } => "INTERNAL_ERROR",
         }
     }
@@ -159,6 +167,10 @@ impl AppError {
                 suggestion,
             }
             | Self::InvalidInput {
+                message,
+                suggestion,
+            }
+            | Self::WriteToolsDisabled {
                 message,
                 suggestion,
             } => ErrorResponse {

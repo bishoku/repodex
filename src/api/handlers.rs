@@ -16,12 +16,15 @@ use crate::api::AppState;
 use crate::error::{AppError, AppResult, ErrorResponse};
 use crate::git::ops;
 use crate::models::{
-    validate_repo_path, DependentFile, DependentsRequest, DependentsResponse, DiffFileEntry,
-    DiffFileStatus, DiffHunk, DiffRequest, DiffResponse, HealthResponse, HistoryRequest,
-    HistoryResponse, OutlineRequest, OutlineResponse, OutlineSymbol, ReadBatchItemResult,
-    ReadBatchRequest, ReadBatchResponse, ReadRequest, ReadResponse, StatusResponse, SymbolMatch,
-    SymbolSearchRequest, SymbolSearchResponse, TreeRequest, TreeResponse, UsageSearchRequest,
-    UsageSearchResponse,
+    validate_identifier, validate_repo_path, AddPrCommentRequest, AddPrCommentResponse,
+    DependentFile, DependentsRequest, DependentsResponse, DiffFileEntry, DiffFileStatus, DiffHunk,
+    DiffRequest, DiffResponse, GetPullRequestRequest, GetPullRequestResponse, HealthResponse,
+    HistoryRequest, HistoryResponse, ListBranchesRequest, ListBranchesResponse,
+    ListProjectsRequest, ListProjectsResponse, ListPullRequestsRequest, ListPullRequestsResponse,
+    ListRepositoriesRequest, ListRepositoriesResponse, OutlineRequest, OutlineResponse,
+    OutlineSymbol, ReadBatchItemResult, ReadBatchRequest, ReadBatchResponse, ReadRequest,
+    ReadResponse, StatusResponse, SymbolMatch, SymbolSearchRequest, SymbolSearchResponse,
+    TreeRequest, TreeResponse, UsageSearchRequest, UsageSearchResponse,
 };
 
 const MAX_READ_LINES: usize = 400;
@@ -809,15 +812,75 @@ pub async fn exec_code_diff(state: &AppState, req: DiffRequest) -> AppResult<Dif
     let limit_files = req.limit_files.unwrap_or(50).clamp(1, 200);
     let glob_matcher = compile_optional_glob(req.path_glob.as_deref())?;
 
-    let resolved = state
-        .repo_manager
-        .ensure_repo_and_resolve_pair(
-            &req.project_key,
-            &req.repo_slug,
-            req.base_ref.as_deref(),
-            &req.head_ref,
-        )
-        .await?;
+    let head_trimmed = req.head_ref.trim();
+    let pr_id = parse_pr_shorthand(head_trimmed);
+    let explicit_base = req
+        .base_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let resolved = if let Some(base) = explicit_base {
+        state
+            .repo_manager
+            .ensure_repo_and_resolve_pair(
+                &req.project_key,
+                &req.repo_slug,
+                Some(&base),
+                head_trimmed,
+                pr_id.is_some(),
+            )
+            .await?
+    } else if let Some(id) = pr_id {
+        // Auto-resolve PR target branch/commit from Bitbucket DC REST API when available.
+        let auto_base = if state.bitbucket.is_http_configured() {
+            let pr = state
+                .bitbucket
+                .get_pull_request(&req.project_key, &req.repo_slug, id, false, 0)
+                .await?;
+            if ops::is_full_sha(&pr.to_commit) {
+                Some(pr.to_commit)
+            } else if !pr.to_branch.is_empty() {
+                Some(pr.to_branch)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        state
+            .repo_manager
+            .ensure_repo_and_resolve_pair(
+                &req.project_key,
+                &req.repo_slug,
+                auto_base.as_deref(),
+                head_trimmed,
+                true,
+            )
+            .await?
+    } else if ops::is_full_sha(head_trimmed) {
+        // Single-commit diff: automatically compare `<sha>^` -> `<sha>`.
+        state
+            .repo_manager
+            .ensure_repo_and_resolve_single_commit_diff(
+                &req.project_key,
+                &req.repo_slug,
+                head_trimmed,
+            )
+            .await?
+    } else {
+        state
+            .repo_manager
+            .ensure_repo_and_resolve_pair(
+                &req.project_key,
+                &req.repo_slug,
+                None,
+                head_trimmed,
+                false,
+            )
+            .await?
+    };
 
     let raw_files = state
         .repo_manager
@@ -1068,9 +1131,52 @@ pub async fn exec_code_history(
         }
     }
 
+    let base_ref_effective = if let Some(b) = req
+        .base_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(b.to_string())
+    } else if let Some(pr_id) = req.git_ref.as_deref().and_then(parse_pr_shorthand) {
+        if state.bitbucket.is_http_configured() {
+            let pr = state
+                .bitbucket
+                .get_pull_request(&req.project_key, &req.repo_slug, pr_id, false, 0)
+                .await?;
+            if ops::is_full_sha(&pr.to_commit) {
+                Some(pr.to_commit)
+            } else if !pr.to_branch.is_empty() {
+                Some(pr.to_branch)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let base_commit = match base_ref_effective {
+        Some(ref base) => Some(
+            state
+                .repo_manager
+                .resolve_additional_ref(&req.project_key, &req.repo_slug, &resolved, base)
+                .await?,
+        ),
+        None => None,
+    };
+
     let commits = state
         .repo_manager
-        .log_commits(&resolved, clean_path.as_deref(), line_range, limit)
+        .log_commits(
+            &resolved,
+            base_commit.as_deref(),
+            clean_path.as_deref(),
+            line_range,
+            limit,
+        )
         .await?;
 
     Ok(HistoryResponse {
@@ -1405,4 +1511,248 @@ async fn path_not_found_with_suggestions(
         ),
         suggestion,
     }
+}
+
+fn parse_pr_shorthand(raw: &str) -> Option<u64> {
+    raw.trim()
+        .strip_prefix("pr:")
+        .and_then(|id| id.parse::<u64>().ok())
+}
+
+// ============================================================================
+// Phase 2: Bitbucket DC Discovery & Pull Request Endpoints
+// ============================================================================
+
+/// List accessible Bitbucket Data Center projects (with optional name filter).
+#[utoipa::path(
+    post,
+    path = "/v1/scm/projects",
+    operation_id = "list_projects",
+    tag = "Bitbucket SCM & Pull Requests",
+    request_body = ListProjectsRequest,
+    responses(
+        (status = 200, description = "Compact list of accessible projects.", body = ListProjectsResponse),
+        (status = 502, description = "Upstream Bitbucket REST API error.", body = ErrorResponse)
+    )
+)]
+pub async fn list_projects(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ListProjectsRequest>,
+) -> AppResult<Json<ListProjectsResponse>> {
+    Ok(Json(exec_list_projects(&state, req).await?))
+}
+
+pub async fn exec_list_projects(
+    state: &AppState,
+    req: ListProjectsRequest,
+) -> AppResult<ListProjectsResponse> {
+    let limit = req.limit.unwrap_or(25).clamp(1, 100);
+    state
+        .bitbucket
+        .list_projects(req.name_filter.as_deref(), limit)
+        .await
+}
+
+/// List repositories in a Bitbucket project (or across all accessible projects).
+#[utoipa::path(
+    post,
+    path = "/v1/scm/repos",
+    operation_id = "list_repositories",
+    tag = "Bitbucket SCM & Pull Requests",
+    request_body = ListRepositoriesRequest,
+    responses(
+        (status = 200, description = "Compact list of repositories.", body = ListRepositoriesResponse),
+        (status = 400, description = "Invalid project_key.", body = ErrorResponse),
+        (status = 502, description = "Upstream Bitbucket REST API error.", body = ErrorResponse)
+    )
+)]
+pub async fn list_repositories(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ListRepositoriesRequest>,
+) -> AppResult<Json<ListRepositoriesResponse>> {
+    Ok(Json(exec_list_repositories(&state, req).await?))
+}
+
+pub async fn exec_list_repositories(
+    state: &AppState,
+    req: ListRepositoriesRequest,
+) -> AppResult<ListRepositoriesResponse> {
+    let project_key = req
+        .project_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(p) = project_key {
+        validate_identifier(p, "project_key")?;
+    }
+    let limit = req.limit.unwrap_or(25).clamp(1, 100);
+    state
+        .bitbucket
+        .list_repositories(project_key, req.name_filter.as_deref(), limit)
+        .await
+}
+
+/// List branches of a Bitbucket repository without cloning it to disk.
+#[utoipa::path(
+    post,
+    path = "/v1/scm/branches",
+    operation_id = "list_branches",
+    tag = "Bitbucket SCM & Pull Requests",
+    request_body = ListBranchesRequest,
+    responses(
+        (status = 200, description = "Compact list of repository branches.", body = ListBranchesResponse),
+        (status = 400, description = "Invalid project_key or repo_slug.", body = ErrorResponse),
+        (status = 404, description = "Repository not found.", body = ErrorResponse),
+        (status = 502, description = "Upstream Bitbucket REST API error.", body = ErrorResponse)
+    )
+)]
+pub async fn list_branches(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ListBranchesRequest>,
+) -> AppResult<Json<ListBranchesResponse>> {
+    Ok(Json(exec_list_branches(&state, req).await?))
+}
+
+pub async fn exec_list_branches(
+    state: &AppState,
+    req: ListBranchesRequest,
+) -> AppResult<ListBranchesResponse> {
+    validate_identifier(&req.project_key, "project_key")?;
+    validate_identifier(&req.repo_slug, "repo_slug")?;
+    let limit = req.limit.unwrap_or(30).clamp(1, 100);
+    state
+        .bitbucket
+        .list_branches(
+            &req.project_key,
+            &req.repo_slug,
+            req.filter.as_deref(),
+            limit,
+        )
+        .await
+}
+
+/// List pull requests for a Bitbucket repository (token-trimmed summary).
+#[utoipa::path(
+    post,
+    path = "/v1/pr/list",
+    operation_id = "list_pull_requests",
+    tag = "Bitbucket SCM & Pull Requests",
+    request_body = ListPullRequestsRequest,
+    responses(
+        (status = 200, description = "Compact list of pull requests.", body = ListPullRequestsResponse),
+        (status = 400, description = "Invalid input.", body = ErrorResponse),
+        (status = 404, description = "Repository not found.", body = ErrorResponse),
+        (status = 502, description = "Upstream Bitbucket REST API error.", body = ErrorResponse)
+    )
+)]
+pub async fn list_pull_requests(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ListPullRequestsRequest>,
+) -> AppResult<Json<ListPullRequestsResponse>> {
+    Ok(Json(exec_list_pull_requests(&state, req).await?))
+}
+
+pub async fn exec_list_pull_requests(
+    state: &AppState,
+    req: ListPullRequestsRequest,
+) -> AppResult<ListPullRequestsResponse> {
+    validate_identifier(&req.project_key, "project_key")?;
+    validate_identifier(&req.repo_slug, "repo_slug")?;
+    let limit = req.limit.unwrap_or(20).clamp(1, 100);
+    state
+        .bitbucket
+        .list_pull_requests(&req.project_key, &req.repo_slug, req.state, limit)
+        .await
+}
+
+/// Fetch pull request metadata (title, description, source/target refs, reviewers) and optional filtered review comments.
+#[utoipa::path(
+    post,
+    path = "/v1/pr/get",
+    operation_id = "get_pull_request",
+    tag = "Bitbucket SCM & Pull Requests",
+    request_body = GetPullRequestRequest,
+    responses(
+        (status = 200, description = "Pull request metadata and optional filtered review comments.", body = GetPullRequestResponse),
+        (status = 400, description = "Invalid input.", body = ErrorResponse),
+        (status = 404, description = "Repository or pull request not found.", body = ErrorResponse),
+        (status = 502, description = "Upstream Bitbucket REST API error.", body = ErrorResponse)
+    )
+)]
+pub async fn get_pull_request(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<GetPullRequestRequest>,
+) -> AppResult<Json<GetPullRequestResponse>> {
+    Ok(Json(exec_get_pull_request(&state, req).await?))
+}
+
+pub async fn exec_get_pull_request(
+    state: &AppState,
+    req: GetPullRequestRequest,
+) -> AppResult<GetPullRequestResponse> {
+    validate_identifier(&req.project_key, "project_key")?;
+    validate_identifier(&req.repo_slug, "repo_slug")?;
+    let comments_limit = req.comments_limit.unwrap_or(30).clamp(1, 100);
+    state
+        .bitbucket
+        .get_pull_request(
+            &req.project_key,
+            &req.repo_slug,
+            req.pr_id,
+            req.include_comments,
+            comments_limit,
+        )
+        .await
+}
+
+/// Post a general, reply, or inline file/line comment on a Bitbucket pull request (requires `ENABLE_WRITE_TOOLS=true`).
+#[utoipa::path(
+    post,
+    path = "/v1/pr/comment",
+    operation_id = "add_pull_request_comment",
+    tag = "Bitbucket SCM & Pull Requests",
+    request_body = AddPrCommentRequest,
+    responses(
+        (status = 200, description = "Comment posted successfully.", body = AddPrCommentResponse),
+        (status = 400, description = "Invalid input.", body = ErrorResponse),
+        (status = 403, description = "Write tools are disabled (set ENABLE_WRITE_TOOLS=true).", body = ErrorResponse),
+        (status = 404, description = "Repository or pull request not found.", body = ErrorResponse),
+        (status = 502, description = "Upstream Bitbucket REST API error.", body = ErrorResponse)
+    )
+)]
+pub async fn add_pull_request_comment(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AddPrCommentRequest>,
+) -> AppResult<Json<AddPrCommentResponse>> {
+    Ok(Json(exec_add_pull_request_comment(&state, req).await?))
+}
+
+pub async fn exec_add_pull_request_comment(
+    state: &AppState,
+    mut req: AddPrCommentRequest,
+) -> AppResult<AddPrCommentResponse> {
+    if !state.config.enable_write_tools {
+        return Err(AppError::WriteToolsDisabled {
+            message: "Write tool 'add_pull_request_comment' is disabled on this server instance."
+                .to_string(),
+            suggestion: Some(
+                "Set ENABLE_WRITE_TOOLS=true to allow agents to post pull request comments."
+                    .to_string(),
+            ),
+        });
+    }
+    validate_identifier(&req.project_key, "project_key")?;
+    validate_identifier(&req.repo_slug, "repo_slug")?;
+    if req.text.trim().is_empty() {
+        return Err(AppError::invalid_input("Field 'text' must not be empty."));
+    }
+    if req.line.is_some() && req.path.is_none() {
+        return Err(AppError::invalid_input(
+            "Field 'path' is required when 'line' is specified for an inline comment.",
+        ));
+    }
+    if let Some(ref p) = req.path {
+        req.path = Some(validate_repo_path(p)?);
+    }
+    state.bitbucket.add_pull_request_comment(&req).await
 }

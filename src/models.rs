@@ -698,7 +698,9 @@ pub struct DiffRequest {
     #[schema(example = "payment-gateway")]
     pub repo_slug: String,
 
-    /// Base Git ref (branch, tag, commit SHA, or `pr:<id>`). Defaults to repository `HEAD` when omitted.
+    /// Optional base Git ref (branch, tag, or commit SHA).
+    /// Omit when `head_ref` is a PR shorthand (`"pr:42"`) — the PR target branch is auto-resolved via Bitbucket DC REST API and diffed using merge-base.
+    /// Omit when `head_ref` is a 40-char commit SHA — automatically diffs against its parent commit (`<sha>^`).
     #[serde(default)]
     #[schema(example = "main")]
     pub base_ref: Option<String>,
@@ -820,6 +822,12 @@ pub struct HistoryRequest {
     #[serde(default)]
     #[schema(example = "main")]
     pub git_ref: Option<String>,
+
+    /// Optional base ref to restrict history to commits reachable from `git_ref` but not `base_ref` (`base_ref..git_ref`).
+    /// When `git_ref` is `"pr:<id>"` and `base_ref` is omitted, the PR target branch is auto-resolved via Bitbucket API so only the PR's own commits are returned.
+    #[serde(default)]
+    #[schema(example = "main")]
+    pub base_ref: Option<String>,
 
     /// Optional repository-relative file path to scope commit history.
     #[serde(default)]
@@ -1043,3 +1051,395 @@ impl_repo_target!(
     HistoryRequest,
     DependentsRequest,
 );
+
+// ============================================================================
+// Phase 2: Bitbucket Data Center SCM Discovery & Pull Request Models
+// ============================================================================
+
+/// Request payload for `POST /v1/scm/projects` to list accessible Bitbucket projects.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
+pub struct ListProjectsRequest {
+    /// Optional case-insensitive name/key filter substring.
+    #[serde(default)]
+    #[schema(example = "PAY")]
+    pub name_filter: Option<String>,
+
+    /// Maximum number of projects to return (default: `25`, max: `100`).
+    #[serde(default)]
+    #[schema(example = 25, minimum = 1, maximum = 100)]
+    pub limit: Option<usize>,
+}
+
+/// Compact Bitbucket project summary.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ProjectSummary {
+    /// Project key (e.g. `"PAY"`).
+    #[schema(example = "PAY")]
+    pub key: String,
+    /// Human-readable project name.
+    #[schema(example = "Payments Platform")]
+    pub name: String,
+    /// Optional project description.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Response payload for `POST /v1/scm/projects`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ListProjectsResponse {
+    /// Number of projects returned.
+    pub count: usize,
+    /// True if more projects exist upstream beyond `limit`.
+    pub truncated: bool,
+    /// Matching projects.
+    pub projects: Vec<ProjectSummary>,
+}
+
+/// Request payload for `POST /v1/scm/repos` to list repositories in a project (or across all projects).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
+pub struct ListRepositoriesRequest {
+    /// Optional project key to scope repository listing (e.g. `"PAY"`). When omitted, searches across all accessible projects.
+    #[serde(default)]
+    #[schema(example = "PAY")]
+    pub project_key: Option<String>,
+
+    /// Optional repository name/slug filter substring.
+    #[serde(default)]
+    #[schema(example = "payment")]
+    pub name_filter: Option<String>,
+
+    /// Maximum number of repositories to return (default: `25`, max: `100`).
+    #[serde(default)]
+    #[schema(example = 25, minimum = 1, maximum = 100)]
+    pub limit: Option<usize>,
+}
+
+/// Compact Bitbucket repository summary.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RepositorySummary {
+    /// Project key owning this repository.
+    #[schema(example = "PAY")]
+    pub project_key: String,
+    /// Repository slug.
+    #[schema(example = "payment-gateway")]
+    pub repo_slug: String,
+    /// Human-readable repository name.
+    #[schema(example = "Payment Gateway")]
+    pub name: String,
+    /// Optional repository description.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Default branch name if reported by upstream.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(example = "main")]
+    pub default_branch: Option<String>,
+}
+
+/// Response payload for `POST /v1/scm/repos`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ListRepositoriesResponse {
+    /// Number of repositories returned.
+    pub count: usize,
+    /// True if more repositories exist upstream beyond `limit`.
+    pub truncated: bool,
+    /// Matching repositories.
+    pub repositories: Vec<RepositorySummary>,
+}
+
+/// Request payload for `POST /v1/scm/branches` to list branches without cloning the repository.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
+pub struct ListBranchesRequest {
+    /// Upstream project key (e.g. `"PAY"`).
+    #[schema(example = "PAY")]
+    pub project_key: String,
+
+    /// Repository slug (e.g. `"payment-gateway"`).
+    #[schema(example = "payment-gateway")]
+    pub repo_slug: String,
+
+    /// Optional branch name filter substring (e.g. `"feature/"`).
+    #[serde(default)]
+    #[schema(example = "feature/")]
+    pub filter: Option<String>,
+
+    /// Maximum number of branches to return (default: `30`, max: `100`).
+    #[serde(default)]
+    #[schema(example = 30, minimum = 1, maximum = 100)]
+    pub limit: Option<usize>,
+}
+
+/// Compact branch entry.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct BranchSummary {
+    /// Short branch display name (e.g. `"main"`, `"feature/v2"`).
+    #[schema(example = "main")]
+    pub name: String,
+    /// Full Git ref ID (e.g. `"refs/heads/main"`).
+    #[schema(example = "refs/heads/main")]
+    pub ref_id: String,
+    /// Latest 40-character commit SHA on this branch.
+    pub latest_commit: String,
+    /// True if this is the repository's default branch.
+    pub is_default: bool,
+}
+
+/// Response payload for `POST /v1/scm/branches`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ListBranchesResponse {
+    /// Number of branches returned.
+    pub count: usize,
+    /// True if more branches exist upstream beyond `limit`.
+    pub truncated: bool,
+    /// Matching branches.
+    pub branches: Vec<BranchSummary>,
+}
+
+/// Pull request state filter for `POST /v1/pr/list`.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema, JsonSchema,
+)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum PullRequestState {
+    #[default]
+    Open,
+    Merged,
+    Declined,
+    All,
+}
+
+impl PullRequestState {
+    pub fn as_bitbucket_param(&self) -> &'static str {
+        match self {
+            Self::Open => "OPEN",
+            Self::Merged => "MERGED",
+            Self::Declined => "DECLINED",
+            Self::All => "ALL",
+        }
+    }
+}
+
+/// Request payload for `POST /v1/pr/list` to list pull requests for a repository.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
+pub struct ListPullRequestsRequest {
+    /// Upstream project key (e.g. `"PAY"`).
+    #[schema(example = "PAY")]
+    pub project_key: String,
+
+    /// Repository slug (e.g. `"payment-gateway"`).
+    #[schema(example = "payment-gateway")]
+    pub repo_slug: String,
+
+    /// Pull request state filter (`OPEN`, `MERGED`, `DECLINED`, or `ALL`; default: `OPEN`).
+    #[serde(default)]
+    pub state: PullRequestState,
+
+    /// Maximum number of pull requests to return (default: `20`, max: `100`).
+    #[serde(default)]
+    #[schema(example = 20, minimum = 1, maximum = 100)]
+    pub limit: Option<usize>,
+}
+
+/// Token-compact pull request list summary.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PullRequestSummary {
+    /// Numeric pull request ID (pass `"pr:<id>"` as `git_ref` or `head_ref` in code intelligence tools).
+    #[schema(example = 42)]
+    pub id: u64,
+    /// Pull request title.
+    #[schema(example = "Add positive amount validation to PaymentService.charge")]
+    pub title: String,
+    /// Pull request state (`OPEN`, `MERGED`, `DECLINED`).
+    #[schema(example = "OPEN")]
+    pub state: String,
+    /// Author display name or username.
+    #[schema(example = "Alice Dev")]
+    pub author: String,
+    /// Source branch name.
+    #[schema(example = "feature/v2")]
+    pub from_branch: String,
+    /// Target branch name.
+    #[schema(example = "main")]
+    pub to_branch: String,
+    /// Last updated timestamp (epoch milliseconds).
+    pub updated_date_ms: i64,
+    /// Number of comments on the pull request, if reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment_count: Option<u64>,
+}
+
+/// Response payload for `POST /v1/pr/list`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ListPullRequestsResponse {
+    /// Number of pull requests returned.
+    pub count: usize,
+    /// True if more pull requests exist upstream beyond `limit`.
+    pub truncated: bool,
+    /// Matching pull requests.
+    pub pull_requests: Vec<PullRequestSummary>,
+}
+
+/// Request payload for `POST /v1/pr/get` to fetch PR metadata and (optionally) filtered review comments.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
+pub struct GetPullRequestRequest {
+    /// Upstream project key (e.g. `"PAY"`).
+    #[schema(example = "PAY")]
+    pub project_key: String,
+
+    /// Repository slug (e.g. `"payment-gateway"`).
+    #[schema(example = "payment-gateway")]
+    pub repo_slug: String,
+
+    /// Numeric pull request ID.
+    #[schema(example = 42)]
+    pub pr_id: u64,
+
+    /// Include filtered review comments and reviewer decisions (default: `true`).
+    /// Noisy `RESCOPED`/`OPENED` events are stripped automatically to save agent tokens.
+    #[serde(default = "default_true")]
+    #[schema(example = true)]
+    pub include_comments: bool,
+
+    /// Maximum number of review comments to include when `include_comments` is `true` (default: `30`, max: `100`).
+    #[serde(default)]
+    #[schema(example = 30, minimum = 1, maximum = 100)]
+    pub comments_limit: Option<usize>,
+}
+
+/// Compact reviewer status entry on a pull request.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PrReviewer {
+    /// Reviewer display name or username.
+    pub name: String,
+    /// Review status (`UNAPPROVED`, `APPROVED`, `NEEDS_WORK`).
+    pub status: String,
+}
+
+/// Compact review comment extracted from Bitbucket PR activities (flattened, acyclic).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PrComment {
+    /// Comment ID (can be passed as `parent_id` when replying via `add_pull_request_comment`).
+    pub id: u64,
+    /// Parent comment ID if this is a reply in a thread.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<u64>,
+    /// Comment author display name.
+    pub author: String,
+    /// Comment markdown text.
+    pub text: String,
+    /// File path if this is an inline diff comment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Line number if this is an inline diff comment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    /// Comment severity/state (e.g. `"NORMAL"`, `"BLOCKER"`, or `"RESOLVED"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Created timestamp (epoch milliseconds).
+    pub created_date_ms: i64,
+}
+
+/// Detailed, token-optimized pull request metadata and optional review comments.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct GetPullRequestResponse {
+    /// Numeric pull request ID.
+    pub id: u64,
+    /// Pull request title.
+    pub title: String,
+    /// Optional pull request description.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Pull request state (`OPEN`, `MERGED`, `DECLINED`).
+    pub state: String,
+    /// Author display name.
+    pub author: String,
+    /// Source branch name.
+    pub from_branch: String,
+    /// Source latest 40-char commit SHA.
+    pub from_commit: String,
+    /// Target branch name.
+    pub to_branch: String,
+    /// Target latest 40-char commit SHA.
+    pub to_commit: String,
+    /// Reviewers and their approval status.
+    pub reviewers: Vec<PrReviewer>,
+    /// Filtered review comments (populated when `include_comments` is `true`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comments: Vec<PrComment>,
+}
+
+/// Line type for inline Bitbucket PR comments.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema, JsonSchema,
+)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum CommentLineType {
+    #[default]
+    Added,
+    Removed,
+    Context,
+}
+
+impl CommentLineType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Added => "ADDED",
+            Self::Removed => "REMOVED",
+            Self::Context => "CONTEXT",
+        }
+    }
+}
+
+/// Request payload for `POST /v1/pr/comment` to post a general, reply, or inline comment on a PR.
+/// Requires `ENABLE_WRITE_TOOLS=true` on the server.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
+pub struct AddPrCommentRequest {
+    /// Upstream project key (e.g. `"PAY"`).
+    #[schema(example = "PAY")]
+    pub project_key: String,
+
+    /// Repository slug (e.g. `"payment-gateway"`).
+    #[schema(example = "payment-gateway")]
+    pub repo_slug: String,
+
+    /// Numeric pull request ID.
+    #[schema(example = 42)]
+    pub pr_id: u64,
+
+    /// Markdown comment body to post.
+    #[schema(example = "Consider validating that `amount` is non-null before calling `signum()`.")]
+    pub text: String,
+
+    /// Optional repository-relative file path to attach an inline diff comment.
+    #[serde(default)]
+    #[schema(example = "src/main/java/com/example/PaymentService.java")]
+    pub path: Option<String>,
+
+    /// Optional 1-based line number (requires `path`) for an inline diff comment.
+    #[serde(default)]
+    #[schema(example = 20)]
+    pub line: Option<usize>,
+
+    /// Line side for inline diff comments (`ADDED`, `REMOVED`, or `CONTEXT`; default: `ADDED`).
+    #[serde(default)]
+    pub line_type: CommentLineType,
+
+    /// Optional parent comment ID to post this comment as a reply in an existing thread.
+    #[serde(default)]
+    pub parent_id: Option<u64>,
+}
+
+/// Response payload for `POST /v1/pr/comment`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AddPrCommentResponse {
+    /// Newly created comment ID on Bitbucket Data Center.
+    pub id: u64,
+    /// Posted comment text.
+    pub text: String,
+    /// File path if attached as an inline comment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Line number if attached as an inline comment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+}
