@@ -1,0 +1,841 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use crate::error::{AppError, AppResult, ErrorResponse};
+
+/// Common repository targeting fields shared across all `/v1/code/*` endpoints.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RepoTarget {
+    /// Upstream project key or namespace (e.g. `"PAY"` for Bitbucket DC or an organization name).
+    /// Must contain only `[A-Za-z0-9_.-]+` characters.
+    #[schema(example = "PAY")]
+    pub project_key: String,
+
+    /// Repository slug (e.g. `"payment-gateway"`).
+    /// Must contain only `[A-Za-z0-9_.-]+` characters.
+    #[schema(example = "payment-gateway")]
+    pub repo_slug: String,
+
+    /// Optional Git reference: 40-char commit SHA, branch name (e.g. `"main"`, `"feature/auth"`),
+    /// tag, full ref (e.g. `"refs/pull-requests/123/from"`), or Bitbucket PR shorthand `"pr:123"`.
+    /// Defaults to the repository's `HEAD` / default branch when omitted.
+    #[serde(default)]
+    #[schema(example = "main")]
+    pub git_ref: Option<String>,
+}
+
+impl RepoTarget {
+    /// Strictly validates `project_key`, `repo_slug`, and optional `git_ref` against path traversal
+    /// and shell/Git flag injection.
+    pub fn validate(&self) -> AppResult<()> {
+        validate_identifier(&self.project_key, "project_key")?;
+        validate_identifier(&self.repo_slug, "repo_slug")?;
+        if let Some(ref git_ref) = self.git_ref {
+            validate_git_ref(git_ref)?;
+        }
+        Ok(())
+    }
+}
+
+pub fn validate_identifier(value: &str, field_name: &str) -> AppResult<()> {
+    if value.is_empty() || value.len() > 128 {
+        return Err(AppError::invalid_input(format!(
+            "Field '{field_name}' must be between 1 and 128 characters."
+        )));
+    }
+    if value == "." || value == ".." || value.contains("..") {
+        return Err(AppError::invalid_input(format!(
+            "Field '{field_name}' contains forbidden path traversal sequence."
+        )));
+    }
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return Err(AppError::invalid_input(format!(
+            "Field '{field_name}' must match [A-Za-z0-9_.-]+."
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_git_ref(git_ref: &str) -> AppResult<()> {
+    let trimmed = git_ref.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return Err(AppError::invalid_input(
+            "Field 'git_ref' must be between 1 and 256 characters when provided.",
+        ));
+    }
+    if trimmed.starts_with('-') {
+        return Err(AppError::invalid_input(
+            "Field 'git_ref' must not start with '-'.",
+        ));
+    }
+    if trimmed.contains("..")
+        || trimmed.contains('\0')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains(' ')
+        || trimmed.contains('\\')
+        || trimmed.contains("~")
+        || trimmed.contains('^')
+    {
+        return Err(AppError::invalid_input(
+            "Field 'git_ref' contains disallowed characters.",
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_repo_path(path: &str) -> AppResult<String> {
+    let normalized = path.trim().trim_start_matches('/');
+    if normalized.is_empty() {
+        return Err(AppError::invalid_input(
+            "Field 'path' must be a non-empty repository-relative file path.",
+        ));
+    }
+    if normalized.contains('\0') || normalized.contains('\\') {
+        return Err(AppError::invalid_input(
+            "Field 'path' contains invalid characters.",
+        ));
+    }
+    for segment in normalized.split('/') {
+        if segment == ".." || segment == "." {
+            return Err(AppError::invalid_input(
+                "Field 'path' must not contain '.' or '..' path segments.",
+            ));
+        }
+    }
+    Ok(normalized.to_string())
+}
+
+// ============================================================================
+// Health & Status Models
+// ============================================================================
+
+/// Liveness and readiness response from `GET /healthz`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct HealthResponse {
+    /// Service status (`"ok"` when healthy).
+    #[schema(example = "ok")]
+    pub status: String,
+    /// `repodex` crate version.
+    #[schema(example = "0.1.0")]
+    pub version: String,
+    /// Detected system `git --version` string.
+    #[schema(example = "git version 2.47.0")]
+    pub git_version: String,
+    /// Seconds elapsed since the server started.
+    #[schema(example = 3600)]
+    pub uptime_seconds: u64,
+}
+
+/// Disk cache entry summary for a single cached bare repository.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CachedRepoStatus {
+    /// Upstream project key.
+    #[schema(example = "PAY")]
+    pub project_key: String,
+    /// Repository slug.
+    #[schema(example = "payment-gateway")]
+    pub repo_slug: String,
+    /// Total disk usage of the bare repository directory in bytes.
+    #[schema(example = 14820352)]
+    pub disk_usage_bytes: u64,
+    /// UTC timestamp when the repository was last accessed by any code endpoint.
+    pub last_accessed_at: DateTime<Utc>,
+    /// True if the repository has been idle for at least `idle_eviction_seconds` and can be evicted.
+    #[schema(example = false)]
+    pub evictable: bool,
+}
+
+/// Disk budget and bare-repository cache status returned by `GET /v1/status`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StatusResponse {
+    /// Configured maximum disk budget across all cached bare repositories, in bytes.
+    #[schema(example = 5368709120_u64)]
+    pub max_budget_bytes: u64,
+    /// Current aggregate disk usage across all cached bare repositories, in bytes.
+    #[schema(example = 29412864_u64)]
+    pub used_bytes: u64,
+    /// Number of bare repositories currently cached on disk.
+    #[schema(example = 2)]
+    pub cached_repos_count: usize,
+    /// Minimum idle duration (seconds) before a cached repository becomes eligible for LRU eviction.
+    #[schema(example = 1800)]
+    pub idle_eviction_seconds: u64,
+    /// List of cached bare repositories sorted by most recently accessed first.
+    pub repos: Vec<CachedRepoStatus>,
+}
+
+// ============================================================================
+// POST /v1/code/tree
+// ============================================================================
+
+/// Request payload for `POST /v1/code/tree` to list repository file paths.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TreeRequest {
+    #[serde(flatten)]
+    pub target: RepoTarget,
+
+    /// Optional directory prefix to scope the listing (e.g. `"src/main/java"`). Defaults to root `""`.
+    #[serde(default)]
+    #[schema(example = "src")]
+    pub path_prefix: Option<String>,
+
+    /// Maximum directory depth relative to `path_prefix` (default: `4`, max: `15`).
+    #[serde(default)]
+    #[schema(example = 4, minimum = 1, maximum = 15)]
+    pub max_depth: Option<usize>,
+
+    /// Optional glob filter applied to file paths (e.g. `"*.java"`, `"**/*.rs"`).
+    #[serde(default)]
+    #[schema(example = "*.java")]
+    pub glob: Option<String>,
+
+    /// Maximum number of file entries to return (default: `500`, max: `5000`).
+    #[serde(default)]
+    #[schema(example = 500, minimum = 1, maximum = 5000)]
+    pub limit: Option<usize>,
+}
+
+/// Response payload for `POST /v1/code/tree`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TreeResponse {
+    /// Full 40-character Git commit SHA resolved for the requested `git_ref`.
+    /// Pass this SHA back as `git_ref` in follow-up calls for deterministic, zero-fetch reads.
+    #[schema(example = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b")]
+    pub resolved_commit: String,
+    /// Total number of matching file paths found before applying `limit`.
+    #[schema(example = 42)]
+    pub total_entries: usize,
+    /// True if more entries matched than were returned due to `limit`.
+    #[schema(example = false)]
+    pub truncated: bool,
+    /// Sorted list of matching repository-relative file paths.
+    #[schema(example = json!(["src/main.rs", "src/lib.rs"]))]
+    pub entries: Vec<String>,
+}
+
+// ============================================================================
+// POST /v1/code/outline
+// ============================================================================
+
+/// Request payload for `POST /v1/code/outline` to extract a token-saving AST outline of a file.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct OutlineRequest {
+    #[serde(flatten)]
+    pub target: RepoTarget,
+
+    /// Repository-relative path to the source file (e.g. `"src/services/OrderService.java"`).
+    #[schema(example = "src/services/OrderService.java")]
+    pub path: String,
+}
+
+/// Structural AST symbol category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SymbolKind {
+    Class,
+    Interface,
+    Struct,
+    Enum,
+    Method,
+    Function,
+    Field,
+    Constant,
+}
+
+/// Hierarchical AST symbol declaration extracted via Tree-sitter (with function/method bodies stripped).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SymbolNode {
+    /// Unqualified symbol name (e.g. `"createOrder"`).
+    #[schema(example = "createOrder")]
+    pub name: String,
+    /// Fully qualified symbol name within the file (e.g. `"OrderService.createOrder"`).
+    #[schema(example = "OrderService.createOrder")]
+    pub qualified_name: String,
+    /// Structural symbol kind.
+    pub kind: SymbolKind,
+    /// Compact declaration signature without the implementation body.
+    #[schema(example = "public Order createOrder(OrderRequest req)")]
+    pub signature: String,
+    /// Annotations, attributes, or decorators attached to this symbol (e.g. `@Transactional`, `#[derive(Debug)]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations: Vec<String>,
+    /// Leading documentation comment or docstring, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_comment: Option<String>,
+    /// 1-based inclusive start line in the source file.
+    #[schema(example = 24)]
+    pub start_line: usize,
+    /// 1-based inclusive end line in the source file.
+    #[schema(example = 58)]
+    pub end_line: usize,
+    /// Nested child symbols (e.g. methods and fields inside a class, struct, or impl block).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(no_recursion)]
+    pub children: Vec<SymbolNode>,
+}
+
+/// Response payload for `POST /v1/code/outline`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct OutlineResponse {
+    /// Resolved 40-character Git commit SHA.
+    #[schema(example = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b")]
+    pub resolved_commit: String,
+    /// Repository-relative file path.
+    #[schema(example = "src/services/OrderService.java")]
+    pub path: String,
+    /// Detected language identifier (e.g. `"java"`, `"go"`, `"rust"`, `"typescript"`, `"tsx"`, `"javascript"`, `"python"`, or `"text"`).
+    #[schema(example = "java")]
+    pub language: String,
+    /// Total number of lines in the file.
+    #[schema(example = 184)]
+    pub total_lines: usize,
+    /// Top-level import/use/package statements found in the file.
+    pub imports: Vec<String>,
+    /// Hierarchical AST symbols declared in the file.
+    pub symbols: Vec<SymbolNode>,
+}
+
+// ============================================================================
+// POST /v1/code/read
+// ============================================================================
+
+/// Request payload for `POST /v1/code/read` to read a specific symbol or line range from a file.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ReadRequest {
+    #[serde(flatten)]
+    pub target: RepoTarget,
+
+    /// Repository-relative path to the file.
+    #[schema(example = "src/services/OrderService.java")]
+    pub path: String,
+
+    /// Optional AST symbol name or qualified name to read (e.g. `"OrderService.createOrder"` or `"createOrder"`).
+    /// When provided, `start_line` and `end_line` are derived automatically from the symbol's AST span.
+    #[serde(default)]
+    #[schema(example = "OrderService.createOrder")]
+    pub symbol_name: Option<String>,
+
+    /// Optional 1-based inclusive start line (used when `symbol_name` is omitted; defaults to `1`).
+    #[serde(default)]
+    #[schema(example = 1, minimum = 1)]
+    pub start_line: Option<usize>,
+
+    /// Optional 1-based inclusive end line (capped at 400 lines per call).
+    #[serde(default)]
+    #[schema(example = 100, minimum = 1)]
+    pub end_line: Option<usize>,
+}
+
+/// Response payload for `POST /v1/code/read`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ReadResponse {
+    /// Resolved 40-character Git commit SHA.
+    #[schema(example = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b")]
+    pub resolved_commit: String,
+    /// Repository-relative file path.
+    #[schema(example = "src/services/OrderService.java")]
+    pub path: String,
+    /// Qualified symbol name that was matched when reading by `symbol_name`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(example = "OrderService.createOrder")]
+    pub symbol_matched: Option<String>,
+    /// 1-based inclusive start line returned.
+    #[schema(example = 24)]
+    pub start_line: usize,
+    /// 1-based inclusive end line returned.
+    #[schema(example = 58)]
+    pub end_line: usize,
+    /// Total number of lines in the file.
+    #[schema(example = 184)]
+    pub total_lines: usize,
+    /// Line-numbered source code (`" 24 | public Order createOrder(...) {"`).
+    pub content: String,
+}
+
+// ============================================================================
+// POST /v1/code/symbols
+// ============================================================================
+
+/// Matching strategy for symbol search queries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchMode {
+    Exact,
+    Prefix,
+    #[default]
+    Substring,
+}
+
+/// Request payload for `POST /v1/code/symbols` to search AST symbol definitions across the repository.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SymbolSearchRequest {
+    #[serde(flatten)]
+    pub target: RepoTarget,
+
+    /// Case-insensitive symbol name query (matches against both simple and qualified names).
+    #[schema(example = "createOrder")]
+    pub query: String,
+
+    /// Match mode: `exact`, `prefix`, or `substring` (default: `substring`).
+    #[serde(default)]
+    pub match_mode: MatchMode,
+
+    /// Optional filter restricting results to specific symbol kinds.
+    #[serde(default)]
+    pub kinds: Option<Vec<SymbolKind>>,
+
+    /// Optional glob pattern to restrict which file paths are searched (e.g. `"src/**/*.java"`).
+    #[serde(default)]
+    #[schema(example = "src/**/*.java")]
+    pub path_glob: Option<String>,
+
+    /// Maximum number of symbol matches to return (default: `30`, max: `100`).
+    #[serde(default)]
+    #[schema(example = 30, minimum = 1, maximum = 100)]
+    pub limit: Option<usize>,
+}
+
+/// A single AST symbol match returned by `POST /v1/code/symbols`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SymbolMatch {
+    /// Repository-relative file path containing the symbol.
+    #[schema(example = "src/services/OrderService.java")]
+    pub path: String,
+    /// Unqualified symbol name.
+    #[schema(example = "createOrder")]
+    pub name: String,
+    /// Qualified symbol name within the file.
+    #[schema(example = "OrderService.createOrder")]
+    pub qualified_name: String,
+    /// Symbol kind.
+    pub kind: SymbolKind,
+    /// Compact declaration signature.
+    #[schema(example = "public Order createOrder(OrderRequest req)")]
+    pub signature: String,
+    /// 1-based inclusive start line.
+    #[schema(example = 24)]
+    pub start_line: usize,
+    /// 1-based inclusive end line.
+    #[schema(example = 58)]
+    pub end_line: usize,
+}
+
+/// Response payload for `POST /v1/code/symbols`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SymbolSearchResponse {
+    /// Resolved 40-character Git commit SHA.
+    #[schema(example = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b")]
+    pub resolved_commit: String,
+    /// Total number of matching symbol definitions found before applying `limit`.
+    #[schema(example = 3)]
+    pub total_matches: usize,
+    /// True if more matches existed than were returned due to `limit`.
+    #[schema(example = false)]
+    pub truncated: bool,
+    /// Matching AST symbol definitions.
+    pub matches: Vec<SymbolMatch>,
+}
+
+// ============================================================================
+// POST /v1/code/usages
+// ============================================================================
+
+/// AST scope filtering mode for `POST /v1/code/usages`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageScopeFilter {
+    /// Return all text/regex matches including comments and string literals.
+    All,
+    /// Exclude matches inside comments and string literals using Tree-sitter AST node inspection.
+    #[default]
+    CodeOnly,
+    /// Return only matches that occur inside function/method call or invocation AST nodes.
+    CallSitesOnly,
+}
+
+/// Request payload for `POST /v1/code/usages` to find identifier or regex references across the repository.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UsageSearchRequest {
+    #[serde(flatten)]
+    pub target: RepoTarget,
+
+    /// Identifier or regular expression pattern to search for.
+    #[schema(example = "charge")]
+    pub query: String,
+
+    /// Treat `query` as a regular expression when `true`; otherwise match literal text (default: `false`).
+    #[serde(default)]
+    #[schema(example = false)]
+    pub is_regex: bool,
+
+    /// AST scope filter: `all`, `code_only` (default), or `call_sites_only`.
+    #[serde(default)]
+    pub scope_filter: UsageScopeFilter,
+
+    /// Optional glob pattern to restrict which file paths are searched (e.g. `"**/*.go"`).
+    #[serde(default)]
+    #[schema(example = "**/*.java")]
+    pub path_glob: Option<String>,
+
+    /// Number of context lines to include above and below each matched line (default: `2`, max: `5`).
+    #[serde(default)]
+    #[schema(example = 2, minimum = 0, maximum = 5)]
+    pub context_lines: Option<usize>,
+
+    /// Maximum number of usage matches to return (default: `40`, max: `100`).
+    #[serde(default)]
+    #[schema(example = 40, minimum = 1, maximum = 100)]
+    pub limit: Option<usize>,
+}
+
+/// A single code usage/reference match returned by `POST /v1/code/usages`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UsageMatch {
+    /// Repository-relative file path.
+    #[schema(example = "src/controllers/CheckoutController.java")]
+    pub path: String,
+    /// 1-based line number of the match.
+    #[schema(example = 47)]
+    pub line: usize,
+    /// Qualified name of the innermost AST symbol (class/method/function) enclosing the matched line, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(example = "CheckoutController.submitPayment")]
+    pub enclosing_symbol: Option<String>,
+    /// Line-numbered code snippet centered around the matched line.
+    pub snippet: String,
+}
+
+/// Response payload for `POST /v1/code/usages`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UsageSearchResponse {
+    /// Resolved 40-character Git commit SHA.
+    #[schema(example = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b")]
+    pub resolved_commit: String,
+    /// Total number of matching usages found before applying `limit`.
+    #[schema(example = 12)]
+    pub total_matches: usize,
+    /// True if more matches existed than were returned due to `limit`.
+    #[schema(example = false)]
+    pub truncated: bool,
+    /// Matched code usages with enclosing symbol context and line-numbered snippets.
+    pub usages: Vec<UsageMatch>,
+}
+
+// ============================================================================
+// POST /v1/code/diff
+// ============================================================================
+
+/// Change status for a file in a Git diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffFileStatus {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+}
+
+/// Request payload for `POST /v1/code/diff` to compare two refs with AST-aware affected symbols.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DiffRequest {
+    /// Upstream project key or namespace (e.g. `"PAY"`).
+    #[schema(example = "PAY")]
+    pub project_key: String,
+
+    /// Repository slug (e.g. `"payment-gateway"`).
+    #[schema(example = "payment-gateway")]
+    pub repo_slug: String,
+
+    /// Base Git ref (branch, tag, commit SHA, or `pr:<id>`). Defaults to repository `HEAD` when omitted.
+    #[serde(default)]
+    #[schema(example = "main")]
+    pub base_ref: Option<String>,
+
+    /// Head Git ref to compare against `base_ref` (e.g. `"feature/v2"`, `"pr:42"`, or 40-char SHA).
+    #[schema(example = "pr:42")]
+    pub head_ref: String,
+
+    /// Optional glob pattern restricting which changed files are returned (e.g. `"**/*.java"`).
+    #[serde(default)]
+    #[schema(example = "**/*.java")]
+    pub path_glob: Option<String>,
+
+    /// Number of unified diff context lines per hunk (default: `3`, max: `10`).
+    #[serde(default)]
+    #[schema(example = 3, minimum = 0, maximum = 10)]
+    pub context_lines: Option<usize>,
+
+    /// Whether to include raw unified diff patch text per hunk (default: `true`).
+    /// Set to `false` for a compact structural summary of changed files and affected symbols.
+    #[serde(default = "default_true")]
+    #[schema(example = true)]
+    pub include_patch: bool,
+
+    /// Maximum number of changed files to return (default: `50`, max: `200`).
+    #[serde(default)]
+    #[schema(example = 50, minimum = 1, maximum = 200)]
+    pub limit_files: Option<usize>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// A single unified diff hunk enriched with Tree-sitter affected symbols.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DiffHunk {
+    /// 1-based start line in the base revision.
+    #[schema(example = 18)]
+    pub old_start: usize,
+    /// Number of lines in the base revision covered by this hunk.
+    #[schema(example = 6)]
+    pub old_lines: usize,
+    /// 1-based start line in the head revision.
+    #[schema(example = 18)]
+    pub new_start: usize,
+    /// Number of lines in the head revision covered by this hunk.
+    #[schema(example = 11)]
+    pub new_lines: usize,
+    /// Raw hunk header line (`@@ -a,b +c,d @@ ...`).
+    pub header: String,
+    /// Qualified AST symbol names overlapping this hunk's changed line range.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected_symbols: Vec<String>,
+    /// Unified diff lines for this hunk (omitted when `include_patch` is `false`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patch: Option<String>,
+}
+
+/// Diff summary and hunks for a single changed file.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DiffFileEntry {
+    /// Repository-relative file path (in head, or base if deleted).
+    #[schema(example = "src/main/java/com/example/PaymentService.java")]
+    pub path: String,
+    /// Previous path when the file was renamed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    /// File change status.
+    pub status: DiffFileStatus,
+    /// Number of added lines in this file.
+    #[schema(example = 14)]
+    pub additions: usize,
+    /// Number of deleted lines in this file.
+    #[schema(example = 3)]
+    pub deletions: usize,
+    /// Deduplicated list of qualified AST symbols touched across all hunks in this file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected_symbols: Vec<String>,
+    /// Structured diff hunks for this file.
+    pub hunks: Vec<DiffHunk>,
+}
+
+/// Response payload for `POST /v1/code/diff`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DiffResponse {
+    /// Resolved 40-character commit SHA for `base_ref`.
+    pub base_commit: String,
+    /// Resolved 40-character commit SHA for `head_ref`.
+    pub head_commit: String,
+    /// Total number of changed files matching filters before `limit_files`.
+    pub total_files: usize,
+    /// True if more changed files existed than were returned due to `limit_files`.
+    pub truncated: bool,
+    /// Total added lines across returned files.
+    pub total_additions: usize,
+    /// Total deleted lines across returned files.
+    pub total_deletions: usize,
+    /// Changed files with AST-enriched hunks.
+    pub files: Vec<DiffFileEntry>,
+}
+
+// ============================================================================
+// POST /v1/code/history
+// ============================================================================
+
+/// Request payload for `POST /v1/code/history` to inspect commit history for a repo, file, or AST symbol.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct HistoryRequest {
+    #[serde(flatten)]
+    pub target: RepoTarget,
+
+    /// Optional repository-relative file path to scope commit history.
+    #[serde(default)]
+    #[schema(example = "src/main/java/com/example/PaymentService.java")]
+    pub path: Option<String>,
+
+    /// Optional AST symbol name (requires `path`). Traces the commit history of the exact line span
+    /// of that symbol using `git log -L`.
+    #[serde(default)]
+    #[schema(example = "PaymentService.charge")]
+    pub symbol_name: Option<String>,
+
+    /// Maximum number of commits to return (default: `10`, max: `50`).
+    #[serde(default)]
+    #[schema(example = 10, minimum = 1, maximum = 50)]
+    pub limit: Option<usize>,
+}
+
+/// A single commit entry returned by `POST /v1/code/history`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommitHistoryEntry {
+    /// Full 40-character commit SHA.
+    pub commit_sha: String,
+    /// Short 7-character commit SHA.
+    pub short_sha: String,
+    /// Commit author name.
+    pub author_name: String,
+    /// Commit author email.
+    pub author_email: String,
+    /// Author timestamp in ISO-8601 format.
+    pub authored_at: String,
+    /// First line of the commit message.
+    pub subject: String,
+    /// Optional commit body (omitted when empty).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
+/// Response payload for `POST /v1/code/history`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct HistoryResponse {
+    /// Resolved 40-character Git commit SHA at which history starts.
+    pub resolved_commit: String,
+    /// File path scoped to, if provided.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Qualified symbol name matched when `symbol_name` was provided.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol_matched: Option<String>,
+    /// Commit history entries in reverse chronological order.
+    pub commits: Vec<CommitHistoryEntry>,
+}
+
+// ============================================================================
+// POST /v1/code/read_batch
+// ============================================================================
+
+/// A single file/symbol/line-range item inside `POST /v1/code/read_batch`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ReadBatchItem {
+    /// Repository-relative path to the file.
+    #[schema(example = "src/main/java/com/example/PaymentService.java")]
+    pub path: String,
+    /// Optional AST symbol name or qualified name to read.
+    #[serde(default)]
+    #[schema(example = "PaymentService.charge")]
+    pub symbol_name: Option<String>,
+    /// Optional 1-based inclusive start line (used when `symbol_name` is omitted).
+    #[serde(default)]
+    pub start_line: Option<usize>,
+    /// Optional 1-based inclusive end line (capped at 400 lines per item).
+    #[serde(default)]
+    pub end_line: Option<usize>,
+}
+
+/// Request payload for `POST /v1/code/read_batch` to read up to 20 code segments in one round-trip.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ReadBatchRequest {
+    #[serde(flatten)]
+    pub target: RepoTarget,
+
+    /// List of 1 to 20 read items to fetch in a single batched call.
+    pub items: Vec<ReadBatchItem>,
+}
+
+/// Per-item result inside `ReadBatchResponse` (allows partial success without failing the whole batch).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ReadBatchItemResult {
+    /// Requested repository-relative path.
+    pub path: String,
+    /// Whether this item succeeded.
+    pub ok: bool,
+    /// Qualified symbol name matched, if read by `symbol_name`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol_matched: Option<String>,
+    /// 1-based inclusive start line returned.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    /// 1-based inclusive end line returned.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<usize>,
+    /// Total number of lines in the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_lines: Option<usize>,
+    /// Line-numbered source code content when `ok` is `true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    /// Structured error details when `ok` is `false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorResponse>,
+}
+
+/// Response payload for `POST /v1/code/read_batch`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ReadBatchResponse {
+    /// Resolved 40-character Git commit SHA shared by all batch items.
+    pub resolved_commit: String,
+    /// Ordered per-item read results matching the input `items` array.
+    pub results: Vec<ReadBatchItemResult>,
+}
+
+// ============================================================================
+// POST /v1/code/dependents
+// ============================================================================
+
+/// Request payload for `POST /v1/code/dependents` to find files importing a target file, module, or symbol.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DependentsRequest {
+    #[serde(flatten)]
+    pub target: RepoTarget,
+
+    /// Optional repository-relative path of the target file whose dependents you want to find.
+    /// `repodex` derives module/stem/top-level symbol tokens from this file automatically.
+    #[serde(default)]
+    #[schema(example = "src/main/java/com/example/PaymentService.java")]
+    pub path: Option<String>,
+
+    /// Optional explicit module/package/symbol import substring to match (e.g. `"com.example.PaymentService"` or `"./http"`).
+    /// At least one of `path` or `query` must be provided.
+    #[serde(default)]
+    #[schema(example = "PaymentService")]
+    pub query: Option<String>,
+
+    /// Optional glob pattern to restrict candidate dependent files (e.g. `"**/*.java"`).
+    #[serde(default)]
+    pub path_glob: Option<String>,
+
+    /// Maximum number of dependent files to return (default: `50`, max: `200`).
+    #[serde(default)]
+    #[schema(example = 50, minimum = 1, maximum = 200)]
+    pub limit: Option<usize>,
+}
+
+/// A single dependent file whose import/use statements reference the target.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DependentFile {
+    /// Repository-relative path of the importing file.
+    pub path: String,
+    /// The specific import/use statements in this file that matched the target.
+    pub matched_imports: Vec<String>,
+}
+
+/// Response payload for `POST /v1/code/dependents`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DependentsResponse {
+    /// Resolved 40-character Git commit SHA.
+    pub resolved_commit: String,
+    /// Import tokens used to match dependent files.
+    pub matched_tokens: Vec<String>,
+    /// Total number of dependent files found before applying `limit`.
+    pub total_dependents: usize,
+    /// True if more dependents existed than were returned due to `limit`.
+    pub truncated: bool,
+    /// Files importing the target file/module/symbol.
+    pub dependents: Vec<DependentFile>,
+}

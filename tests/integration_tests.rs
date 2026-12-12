@@ -1,0 +1,1251 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+use repodex::{build_router, AppState, Config};
+
+// ============================================================================
+// Test Fixture Helpers (Real Local Bare Git Repositories — Zero Network)
+// ============================================================================
+
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Repodex Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Repodex Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .expect("git command should run");
+    assert!(
+        output.status.success(),
+        "git {:?} failed in {}: {}",
+        args,
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn write_repo_file(work_dir: &Path, rel_path: &str, content: &str) {
+    let full = work_dir.join(rel_path);
+    if let Some(parent) = full.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(full, content).unwrap();
+}
+
+/// Create a real upstream bare Git repo at `<upstream_root>/scm/<project>/<repo>.git`
+/// populated with Java, Go, Rust, TypeScript, Python, and YAML files across `main`, `feature/v2`,
+/// and a simulated Bitbucket PR ref `refs/pull-requests/42/from`.
+fn create_multilang_upstream_repo(upstream_root: &Path, project: &str, repo: &str) -> PathBuf {
+    let work_dir = tempfile::tempdir().unwrap();
+    run_git(work_dir.path(), &["init", "-b", "main"]);
+
+    // Java file
+    write_repo_file(
+        work_dir.path(),
+        "src/main/java/com/example/PaymentService.java",
+        r#"package com.example;
+
+import java.math.BigDecimal;
+import java.util.UUID;
+
+/**
+ * Core payment processing service.
+ */
+@Service
+public class PaymentService {
+    public static final String DEFAULT_CURRENCY = "USD";
+    private final AuditLogger auditLogger;
+
+    /**
+     * Charges a customer account.
+     */
+    @Transactional
+    public String charge(String accountId, BigDecimal amount) {
+        // Note: charge must be idempotent
+        String note = "Calling charge for " + accountId;
+        auditLogger.record(note);
+        return UUID.randomUUID().toString();
+    }
+
+    public boolean refund(String txId) {
+        return txId != null && !txId.isEmpty();
+    }
+}
+"#,
+    );
+
+    write_repo_file(
+        work_dir.path(),
+        "src/main/java/com/example/CheckoutController.java",
+        r#"package com.example;
+
+import java.math.BigDecimal;
+
+public class CheckoutController {
+    private final PaymentService paymentService;
+
+    public String submitCheckout(String accountId, BigDecimal amount) {
+        // invoke charge on paymentService
+        String label = "charge";
+        return paymentService.charge(accountId, amount);
+    }
+}
+"#,
+    );
+
+    // Go file
+    write_repo_file(
+        work_dir.path(),
+        "pkg/ledger/ledger.go",
+        r#"package ledger
+
+import "fmt"
+
+// Ledger tracks account balances.
+type Ledger struct {
+	Currency string
+}
+
+// RecordEntry appends a transaction entry.
+func (l *Ledger) RecordEntry(id string, amount int64) string {
+	return fmt.Sprintf("%s:%d:%s", id, amount, l.Currency)
+}
+
+func FormatReceipt(id string) string {
+	return "receipt-" + id
+}
+"#,
+    );
+
+    // Rust file
+    write_repo_file(
+        work_dir.path(),
+        "crates/engine/src/risk.rs",
+        r#"use std::collections::HashMap;
+
+/// Evaluates transaction risk scores.
+#[derive(Debug, Clone)]
+pub struct RiskEngine {
+    pub threshold: u32,
+}
+
+impl RiskEngine {
+    /// Returns true if the score exceeds the configured threshold.
+    pub fn is_high_risk(&self, score: u32) -> bool {
+        score >= self.threshold
+    }
+}
+
+pub fn normalize_score(raw: u32) -> u32 {
+    raw.min(100)
+}
+"#,
+    );
+
+    // TypeScript file
+    write_repo_file(
+        work_dir.path(),
+        "web/src/client.ts",
+        r#"import { fetchJson } from "./http";
+
+/**
+ * Payment HTTP client.
+ */
+export class PaymentClient {
+  private readonly baseUrl: string;
+
+  async submitPayment(amount: number): Promise<string> {
+    return fetchJson(`${this.baseUrl}/charge`, { amount });
+  }
+}
+
+export const MAX_RETRIES = 3;
+"#,
+    );
+
+    write_repo_file(
+        work_dir.path(),
+        "web/src/checkout.ts",
+        r#"import { PaymentClient } from "./client";
+
+export async function runCheckout(client: PaymentClient, amount: number): Promise<string> {
+  return client.submitPayment(amount);
+}
+"#,
+    );
+
+    // Python file
+    write_repo_file(
+        work_dir.path(),
+        "scripts/reconcile.py",
+        r#"import json
+
+DEFAULT_LIMIT = 100
+
+
+class Reconciler:
+    """Reconciles daily settlement batches."""
+
+    @staticmethod
+    def verify_batch(batch_id: str) -> bool:
+        """Verify that a batch identifier is valid."""
+        return len(batch_id) > 0
+
+
+def run_reconciliation(batch_id: str) -> bool:
+    return Reconciler.verify_batch(batch_id)
+"#,
+    );
+
+    // Plain text / YAML file (fallback)
+    write_repo_file(
+        work_dir.path(),
+        "config/app.yaml",
+        "service:\n  name: payment-gateway\n  currency: USD\n",
+    );
+
+    run_git(work_dir.path(), &["add", "."]);
+    run_git(
+        work_dir.path(),
+        &["commit", "-m", "Initial multi-language commit"],
+    );
+
+    // Create feature/v2 branch with an added file AND a modification inside PaymentService.charge
+    run_git(work_dir.path(), &["checkout", "-b", "feature/v2"]);
+    write_repo_file(
+        work_dir.path(),
+        "src/main/java/com/example/PaymentService.java",
+        r#"package com.example;
+
+import java.math.BigDecimal;
+import java.util.UUID;
+
+/**
+ * Core payment processing service.
+ */
+@Service
+public class PaymentService {
+    public static final String DEFAULT_CURRENCY = "USD";
+    private final AuditLogger auditLogger;
+
+    /**
+     * Charges a customer account with idempotency check.
+     */
+    @Transactional
+    public String charge(String accountId, BigDecimal amount) {
+        // Note: charge must be idempotent
+        if (amount.signum() <= 0) {
+            throw new IllegalArgumentException("Amount must be positive");
+        }
+        String note = "Calling charge for " + accountId;
+        auditLogger.record(note);
+        return UUID.randomUUID().toString();
+    }
+
+    public boolean refund(String txId) {
+        return txId != null && !txId.isEmpty();
+    }
+}
+"#,
+    );
+    write_repo_file(
+        work_dir.path(),
+        "src/main/java/com/example/V2Feature.java",
+        r#"package com.example;
+
+public class V2Feature {
+    public String executeV2() {
+        return "v2-active";
+    }
+}
+"#,
+    );
+    run_git(work_dir.path(), &["add", "."]);
+    run_git(
+        work_dir.path(),
+        &[
+            "commit",
+            "-m",
+            "Add V2Feature and validate positive charge amount",
+        ],
+    );
+    let feature_sha = run_git(work_dir.path(), &["rev-parse", "HEAD"]);
+
+    // Switch back to main
+    run_git(work_dir.path(), &["checkout", "main"]);
+
+    // Clone into a bare upstream repository matching Bitbucket DC URL layout
+    let bare_path = upstream_root
+        .join("scm")
+        .join(project)
+        .join(format!("{repo}.git"));
+    std::fs::create_dir_all(bare_path.parent().unwrap()).unwrap();
+    run_git(
+        upstream_root,
+        &[
+            "clone",
+            "--bare",
+            work_dir.path().to_str().unwrap(),
+            bare_path.to_str().unwrap(),
+        ],
+    );
+
+    // Simulate a Bitbucket Data Center PR ref: refs/pull-requests/42/from -> feature/v2 commit
+    run_git(
+        &bare_path,
+        &["update-ref", "refs/pull-requests/42/from", &feature_sha],
+    );
+
+    bare_path
+}
+
+fn create_simple_upstream_repo(
+    upstream_root: &Path,
+    project: &str,
+    repo: &str,
+    payload: &str,
+) -> PathBuf {
+    let work_dir = tempfile::tempdir().unwrap();
+    run_git(work_dir.path(), &["init", "-b", "main"]);
+    write_repo_file(
+        work_dir.path(),
+        "README.md",
+        &format!("# {repo}\n\n{payload}\n"),
+    );
+    run_git(work_dir.path(), &["add", "."]);
+    run_git(work_dir.path(), &["commit", "-m", "Initial commit"]);
+
+    let bare_path = upstream_root
+        .join("scm")
+        .join(project)
+        .join(format!("{repo}.git"));
+    std::fs::create_dir_all(bare_path.parent().unwrap()).unwrap();
+    run_git(
+        upstream_root,
+        &[
+            "clone",
+            "--bare",
+            work_dir.path().to_str().unwrap(),
+            bare_path.to_str().unwrap(),
+        ],
+    );
+    bare_path
+}
+
+fn test_config(upstream_root: &Path, data_dir: &Path) -> Config {
+    Config {
+        git_base_url: format!("file://{}", upstream_root.display()),
+        git_url_template: "{base_url}/scm/{project}/{repo}.git".to_string(),
+        data_dir: data_dir.to_path_buf(),
+        sync_ttl_seconds: 60,
+        ..Config::default()
+    }
+}
+
+async fn send_json(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+    auth_token: Option<&str>,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if body.is_some() {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+    }
+    if let Some(tok) = auth_token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let req_body = match body {
+        Some(v) => Body::from(serde_json::to_vec(&v).unwrap()),
+        None => Body::empty(),
+    };
+    let response = app
+        .clone()
+        .oneshot(builder.body(req_body).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let json: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    (status, headers, json)
+}
+
+// ============================================================================
+// 1. Lazy Bare Clone, Branch Isolation, PR Shorthand & Commit SHA Fast-Path
+// ============================================================================
+
+#[tokio::test]
+async fn test_lazy_bare_clone_and_concurrent_branch_isolation() {
+    let upstream = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    create_multilang_upstream_repo(upstream.path(), "PAY", "payment-gateway");
+
+    let state = AppState::new(test_config(upstream.path(), data.path())).unwrap();
+    let app = build_router(state);
+
+    // Concurrently query `main`, `feature/v2`, and Bitbucket PR shorthand `pr:42`
+    let (res_main, res_feature, res_pr) = tokio::join!(
+        send_json(
+            &app,
+            "POST",
+            "/v1/code/tree",
+            Some(json!({
+                "project_key": "PAY",
+                "repo_slug": "payment-gateway",
+                "git_ref": "main",
+                "max_depth": 10
+            })),
+            None
+        ),
+        send_json(
+            &app,
+            "POST",
+            "/v1/code/tree",
+            Some(json!({
+                "project_key": "PAY",
+                "repo_slug": "payment-gateway",
+                "git_ref": "feature/v2",
+                "max_depth": 10
+            })),
+            None
+        ),
+        send_json(
+            &app,
+            "POST",
+            "/v1/code/tree",
+            Some(json!({
+                "project_key": "PAY",
+                "repo_slug": "payment-gateway",
+                "git_ref": "pr:42",
+                "max_depth": 10
+            })),
+            None
+        )
+    );
+
+    assert_eq!(res_main.0, StatusCode::OK);
+    assert_eq!(res_feature.0, StatusCode::OK);
+    assert_eq!(res_pr.0, StatusCode::OK);
+
+    let main_entries: Vec<&str> = res_main.2["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let feature_entries: Vec<&str> = res_feature.2["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+
+    assert!(!main_entries.contains(&"src/main/java/com/example/V2Feature.java"));
+    assert!(feature_entries.contains(&"src/main/java/com/example/V2Feature.java"));
+    assert_eq!(
+        res_feature.2["resolved_commit"],
+        res_pr.2["resolved_commit"]
+    );
+    assert_ne!(
+        res_main.2["resolved_commit"],
+        res_feature.2["resolved_commit"]
+    );
+
+    // Verify bare repository on disk (no working-tree checkout!)
+    let bare_dir = data.path().join("PAY").join("payment-gateway.git");
+    assert!(bare_dir.join("HEAD").exists());
+    assert!(!bare_dir.join("src").exists());
+
+    // Deterministic follow-up read using the 40-char resolved_commit SHA
+    let sha = res_main.2["resolved_commit"].as_str().unwrap();
+    assert_eq!(sha.len(), 40);
+    let (status, _, body) = send_json(
+        &app,
+        "POST",
+        "/v1/code/tree",
+        Some(json!({
+            "project_key": "PAY",
+            "repo_slug": "payment-gateway",
+            "git_ref": sha,
+            "glob": "*.java",
+            "max_depth": 10
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["resolved_commit"].as_str().unwrap(), sha);
+    assert_eq!(body["total_entries"].as_u64().unwrap(), 2);
+}
+
+// ============================================================================
+// 2. Tree-sitter Outline & Targeted Symbol Read (+ Typo Suggestions)
+// ============================================================================
+
+#[tokio::test]
+async fn test_outline_across_languages_and_symbol_read() {
+    let upstream = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    create_multilang_upstream_repo(upstream.path(), "PAY", "payment-gateway");
+
+    let state = AppState::new(test_config(upstream.path(), data.path())).unwrap();
+    let app = build_router(state);
+
+    // Java outline
+    let (status, _, java_outline) = send_json(
+        &app,
+        "POST",
+        "/v1/code/outline",
+        Some(json!({
+            "project_key": "PAY",
+            "repo_slug": "payment-gateway",
+            "path": "src/main/java/com/example/PaymentService.java"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(java_outline["language"], "java");
+    assert_eq!(java_outline["imports"].as_array().unwrap().len(), 2);
+    let cls = &java_outline["symbols"][0];
+    assert_eq!(cls["name"], "PaymentService");
+    assert_eq!(cls["kind"], "class");
+    assert!(cls["annotations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a == "@Service"));
+    let charge_sym = cls["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "charge")
+        .expect("charge method should exist");
+    assert_eq!(charge_sym["qualified_name"], "PaymentService.charge");
+    assert!(!charge_sym["signature"].as_str().unwrap().contains("UUID"));
+    assert!(charge_sym["annotations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a == "@Transactional"));
+
+    // Go, Rust, TypeScript, Python, and plain-text YAML outlines
+    for (path, expected_lang, expected_sym) in [
+        ("pkg/ledger/ledger.go", "go", "Ledger.RecordEntry"),
+        ("crates/engine/src/risk.rs", "rust", "RiskEngine"),
+        ("web/src/client.ts", "typescript", "PaymentClient"),
+        ("scripts/reconcile.py", "python", "Reconciler"),
+        ("config/app.yaml", "text", ""),
+    ] {
+        let (st, _, out) = send_json(
+            &app,
+            "POST",
+            "/v1/code/outline",
+            Some(json!({
+                "project_key": "PAY",
+                "repo_slug": "payment-gateway",
+                "path": path
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "outline failed for {path}");
+        assert_eq!(out["language"], expected_lang);
+        if !expected_sym.is_empty() {
+            let syms_json = out["symbols"].to_string();
+            assert!(
+                syms_json.contains(expected_sym),
+                "expected '{expected_sym}' in outline for {path}: {syms_json}"
+            );
+        }
+    }
+
+    // Targeted read by symbol_name: "PaymentService.charge"
+    let (st, _, read_sym) = send_json(
+        &app,
+        "POST",
+        "/v1/code/read",
+        Some(json!({
+            "project_key": "PAY",
+            "repo_slug": "payment-gateway",
+            "path": "src/main/java/com/example/PaymentService.java",
+            "symbol_name": "PaymentService.charge"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(read_sym["symbol_matched"], "PaymentService.charge");
+    let content = read_sym["content"].as_str().unwrap();
+    assert!(content.contains("public String charge("));
+    assert!(!content.contains("public boolean refund("));
+
+    // Typo in symbol_name returns 404 SYMBOL_NOT_FOUND with Levenshtein suggestion
+    let (st, _, err_body) = send_json(
+        &app,
+        "POST",
+        "/v1/code/read",
+        Some(json!({
+            "project_key": "PAY",
+            "repo_slug": "payment-gateway",
+            "path": "src/main/java/com/example/PaymentService.java",
+            "symbol_name": "PaymentService.charg"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(err_body["error_code"], "SYMBOL_NOT_FOUND");
+    assert!(err_body["suggestion"]
+        .as_str()
+        .unwrap()
+        .contains("PaymentService.charge"));
+
+    // Plain-text line-range read on YAML fallback file
+    let (st, _, yaml_read) = send_json(
+        &app,
+        "POST",
+        "/v1/code/read",
+        Some(json!({
+            "project_key": "PAY",
+            "repo_slug": "payment-gateway",
+            "path": "config/app.yaml",
+            "start_line": 1,
+            "end_line": 2
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(yaml_read["content"]
+        .as_str()
+        .unwrap()
+        .contains("payment-gateway"));
+}
+
+// ============================================================================
+// 3. Symbol Search & AST-Filtered Usages
+// ============================================================================
+
+#[tokio::test]
+async fn test_symbol_search_and_ast_filtered_usages() {
+    let upstream = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    create_multilang_upstream_repo(upstream.path(), "PAY", "payment-gateway");
+
+    let state = AppState::new(test_config(upstream.path(), data.path())).unwrap();
+    let app = build_router(state);
+
+    // Search symbols across repository (ignores comments/strings)
+    let (st, _, sym_res) = send_json(
+        &app,
+        "POST",
+        "/v1/code/symbols",
+        Some(json!({
+            "project_key": "PAY",
+            "repo_slug": "payment-gateway",
+            "query": "charge",
+            "kinds": ["method"]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sym_res["total_matches"], 1);
+    assert_eq!(
+        sym_res["matches"][0]["qualified_name"],
+        "PaymentService.charge"
+    );
+
+    // Usages with scope_filter: "all" includes comments and strings
+    let (st, _, usages_all) = send_json(
+        &app,
+        "POST",
+        "/v1/code/usages",
+        Some(json!({
+            "project_key": "PAY",
+            "repo_slug": "payment-gateway",
+            "query": "charge",
+            "scope_filter": "all",
+            "path_glob": "*.java"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let all_count = usages_all["total_matches"].as_u64().unwrap();
+    assert!(
+        all_count >= 5,
+        "expected comments+strings+code matches, got {all_count}"
+    );
+
+    // Usages with scope_filter: "code_only" excludes comments and string literals
+    let (st, _, usages_code) = send_json(
+        &app,
+        "POST",
+        "/v1/code/usages",
+        Some(json!({
+            "project_key": "PAY",
+            "repo_slug": "payment-gateway",
+            "query": "charge",
+            "scope_filter": "code_only",
+            "path_glob": "*.java"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let code_count = usages_code["total_matches"].as_u64().unwrap();
+    assert!(
+        code_count < all_count,
+        "code_only ({code_count}) should exclude comment/string matches from all ({all_count})"
+    );
+
+    // Usages with scope_filter: "call_sites_only" finds only actual call invocations
+    let (st, _, usages_calls) = send_json(
+        &app,
+        "POST",
+        "/v1/code/usages",
+        Some(json!({
+            "project_key": "PAY",
+            "repo_slug": "payment-gateway",
+            "query": "charge",
+            "scope_filter": "call_sites_only",
+            "path_glob": "*.java"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(usages_calls["total_matches"], 1);
+    let call = &usages_calls["usages"][0];
+    assert_eq!(
+        call["path"],
+        "src/main/java/com/example/CheckoutController.java"
+    );
+    assert_eq!(
+        call["enclosing_symbol"],
+        "CheckoutController.submitCheckout"
+    );
+    assert!(call["snippet"]
+        .as_str()
+        .unwrap()
+        .contains("paymentService.charge("));
+}
+
+// ============================================================================
+// 4. Disk Budget & Idle LRU Eviction (503 Retry-After -> Evict -> 200 OK)
+// ============================================================================
+
+#[tokio::test]
+async fn test_disk_budget_exhaustion_and_lru_eviction() {
+    let upstream = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+
+    let repo1_upstream =
+        create_simple_upstream_repo(upstream.path(), "OPS", "repo-one", "payload-1");
+    create_simple_upstream_repo(upstream.path(), "OPS", "repo-two", "payload-2");
+    create_simple_upstream_repo(upstream.path(), "OPS", "repo-three", "payload-3");
+
+    // Measure actual bare repo size and set budget to allow 2 repos, but NOT 3 repos.
+    let single_repo_bytes = repodex::git::ops::dir_size_bytes(&repo1_upstream);
+    let tight_budget = (single_repo_bytes * 2) + (single_repo_bytes / 2);
+
+    let mut cfg = test_config(upstream.path(), data.path());
+    cfg.max_disk_budget_bytes = tight_budget;
+    cfg.idle_eviction_seconds = 2;
+
+    let state = AppState::new(cfg).unwrap();
+    let app = build_router(state);
+
+    // 1. Access Repo 1 -> 200 OK
+    let (st, _, _) = send_json(
+        &app,
+        "POST",
+        "/v1/code/tree",
+        Some(json!({ "project_key": "OPS", "repo_slug": "repo-one" })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Small delay so Repo 1 is strictly older than Repo 2 in LRU order
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 2. Access Repo 2 -> 200 OK
+    let (st, _, _) = send_json(
+        &app,
+        "POST",
+        "/v1/code/tree",
+        Some(json!({ "project_key": "OPS", "repo_slug": "repo-two" })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 3. Immediately access Repo 3 while both Repo 1 & Repo 2 are active -> 503 DISK_BUDGET_EXHAUSTED
+    let (st, headers, err) = send_json(
+        &app,
+        "POST",
+        "/v1/code/tree",
+        Some(json!({ "project_key": "OPS", "repo_slug": "repo-three" })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err["error_code"], "DISK_BUDGET_EXHAUSTED");
+    assert!(err["retry_after_seconds"].as_u64().unwrap() >= 1);
+    let retry_after_hdr = headers
+        .get(header::RETRY_AFTER)
+        .expect("Retry-After header must be present")
+        .to_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!(retry_after_hdr >= 1);
+
+    // 4. Wait for Repo 1's idle lease (2s) to expire, keeping Repo 2 fresh
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (st, _, _) = send_json(
+        &app,
+        "POST",
+        "/v1/code/tree",
+        Some(json!({ "project_key": "OPS", "repo_slug": "repo-two" })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    // 5. Request Repo 3 again -> evicts Repo 1 automatically and succeeds with 200 OK!
+    let (st, _, _) = send_json(
+        &app,
+        "POST",
+        "/v1/code/tree",
+        Some(json!({ "project_key": "OPS", "repo_slug": "repo-three" })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Confirm Repo 1 was evicted from disk and status reflects Repo 2 + Repo 3
+    assert!(!data.path().join("OPS").join("repo-one.git").exists());
+    assert!(data.path().join("OPS").join("repo-three.git").exists());
+
+    let (st, _, status_body) = send_json(&app, "GET", "/v1/status", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(status_body["cached_repos_count"], 2);
+}
+
+// ============================================================================
+// 5. OpenAPI 3.1 Validity, Healthz, Auth Middleware & Input Validation
+// ============================================================================
+
+#[tokio::test]
+async fn test_openapi_31_healthz_auth_and_validation() {
+    let upstream = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+
+    let mut cfg = test_config(upstream.path(), data.path());
+    cfg.api_auth_token = Some("test-secret-token".to_string());
+
+    let state = AppState::new(cfg).unwrap();
+    let app = build_router(state);
+
+    // /healthz is exempt from API_AUTH_TOKEN
+    let (st, _, health) = send_json(&app, "GET", "/healthz", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(health["status"], "ok");
+
+    // /v1/status rejects missing token
+    let (st, _, unauth) = send_json(&app, "GET", "/v1/status", None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(unauth["error_code"], "UNAUTHORIZED");
+
+    // /openapi.json returns valid OpenAPI 3.1.0 with all /v1/code/* endpoints
+    let (st, _, spec) = send_json(
+        &app,
+        "GET",
+        "/openapi.json",
+        None,
+        Some("test-secret-token"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(spec["openapi"], "3.1.0");
+
+    let paths = spec["paths"].as_object().unwrap();
+    for expected in [
+        "/healthz",
+        "/v1/status",
+        "/v1/code/tree",
+        "/v1/code/outline",
+        "/v1/code/read",
+        "/v1/code/read_batch",
+        "/v1/code/symbols",
+        "/v1/code/usages",
+        "/v1/code/diff",
+        "/v1/code/history",
+        "/v1/code/dependents",
+    ] {
+        assert!(
+            paths.contains_key(expected),
+            "OpenAPI spec missing path {expected}"
+        );
+    }
+
+    // Path traversal is strictly rejected
+    let (st, _, bad) = send_json(
+        &app,
+        "POST",
+        "/v1/code/tree",
+        Some(json!({
+            "project_key": "../etc",
+            "repo_slug": "passwd"
+        })),
+        Some("test-secret-token"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad["error_code"], "INVALID_INPUT");
+}
+
+// ============================================================================
+// 6. AST-Aware Diff (POST /v1/code/diff) & Symbol History (POST /v1/code/history)
+// ============================================================================
+
+#[tokio::test]
+async fn test_ast_aware_diff_and_symbol_history() {
+    let upstream = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    create_multilang_upstream_repo(upstream.path(), "PAY", "payment-gateway");
+
+    let state = AppState::new(test_config(upstream.path(), data.path())).unwrap();
+    let app = build_router(state);
+
+    // Diff main -> pr:42 with patches included
+    let (st, _, diff) = send_json(
+        &app,
+        "POST",
+        "/v1/code/diff",
+        Some(json!({
+            "project_key": "PAY",
+            "repo_slug": "payment-gateway",
+            "base_ref": "main",
+            "head_ref": "pr:42"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(diff["total_files"], 2);
+    assert!(diff["total_additions"].as_u64().unwrap() >= 5);
+
+    let files = diff["files"].as_array().unwrap();
+    let payment_diff = files
+        .iter()
+        .find(|f| f["path"] == "src/main/java/com/example/PaymentService.java")
+        .expect("PaymentService.java should appear in diff");
+    assert_eq!(payment_diff["status"], "modified");
+    assert!(payment_diff["affected_symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s == "PaymentService.charge"));
+    assert!(payment_diff["hunks"][0]["patch"].is_string());
+
+    let v2_diff = files
+        .iter()
+        .find(|f| f["path"] == "src/main/java/com/example/V2Feature.java")
+        .expect("V2Feature.java should appear in diff");
+    assert_eq!(v2_diff["status"], "added");
+    assert!(v2_diff["affected_symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s == "V2Feature.executeV2"));
+
+    // Compact summary mode (`include_patch: false`) omits raw patch text
+    let (st, _, compact_diff) = send_json(
+        &app,
+        "POST",
+        "/v1/code/diff",
+        Some(json!({
+            "project_key": "PAY",
+            "repo_slug": "payment-gateway",
+            "base_ref": "main",
+            "head_ref": "pr:42",
+            "include_patch": false
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(compact_diff["files"][0]["hunks"][0].get("patch").is_none());
+
+    // Symbol-level history via `git log -L` for PaymentService.charge on feature/v2
+    let (st, _, hist) = send_json(
+        &app,
+        "POST",
+        "/v1/code/history",
+        Some(json!({
+            "project_key": "PAY",
+            "repo_slug": "payment-gateway",
+            "git_ref": "feature/v2",
+            "path": "src/main/java/com/example/PaymentService.java",
+            "symbol_name": "PaymentService.charge",
+            "limit": 10
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hist["symbol_matched"], "PaymentService.charge");
+    let commits = hist["commits"].as_array().unwrap();
+    assert_eq!(commits.len(), 2);
+    assert!(commits[0]["subject"]
+        .as_str()
+        .unwrap()
+        .contains("validate positive charge amount"));
+    assert!(commits[1]["subject"]
+        .as_str()
+        .unwrap()
+        .contains("Initial multi-language commit"));
+}
+
+// ============================================================================
+// 7. Batched Reads (POST /v1/code/read_batch) & Dependents (POST /v1/code/dependents)
+// ============================================================================
+
+#[tokio::test]
+async fn test_read_batch_partial_success_and_dependents() {
+    let upstream = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    create_multilang_upstream_repo(upstream.path(), "PAY", "payment-gateway");
+
+    let state = AppState::new(test_config(upstream.path(), data.path())).unwrap();
+    let app = build_router(state);
+
+    // Batched read with 2 valid items and 1 missing symbol -> 200 OK with partial success
+    let (st, _, batch) = send_json(
+        &app,
+        "POST",
+        "/v1/code/read_batch",
+        Some(json!({
+            "project_key": "PAY",
+            "repo_slug": "payment-gateway",
+            "items": [
+                {
+                    "path": "src/main/java/com/example/PaymentService.java",
+                    "symbol_name": "PaymentService.charge"
+                },
+                {
+                    "path": "pkg/ledger/ledger.go",
+                    "symbol_name": "Ledger.RecordEntry"
+                },
+                {
+                    "path": "src/main/java/com/example/PaymentService.java",
+                    "symbol_name": "PaymentService.nonExistent"
+                }
+            ]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let results = batch["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["ok"], true);
+    assert_eq!(results[0]["symbol_matched"], "PaymentService.charge");
+    assert_eq!(results[1]["ok"], true);
+    assert_eq!(results[1]["symbol_matched"], "Ledger.RecordEntry");
+    assert_eq!(results[2]["ok"], false);
+    assert_eq!(results[2]["error"]["error_code"], "SYMBOL_NOT_FOUND");
+    assert!(results[2]["error"]["suggestion"].is_string());
+
+    // Dependents: find files importing web/src/client.ts (PaymentClient)
+    let (st, _, deps) = send_json(
+        &app,
+        "POST",
+        "/v1/code/dependents",
+        Some(json!({
+            "project_key": "PAY",
+            "repo_slug": "payment-gateway",
+            "path": "web/src/client.ts"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(deps["total_dependents"], 1);
+    assert_eq!(deps["dependents"][0]["path"], "web/src/checkout.ts");
+    assert!(deps["dependents"][0]["matched_imports"][0]
+        .as_str()
+        .unwrap()
+        .contains("PaymentClient"));
+}
+
+// ============================================================================
+// 8. Native Stateless MCP Streamable HTTP Endpoint (POST /mcp, 2026-07-28)
+// ============================================================================
+
+#[tokio::test]
+async fn test_stateless_mcp_streamable_http_2026_07_28() {
+    let upstream = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    create_multilang_upstream_repo(upstream.path(), "PAY", "payment-gateway");
+
+    let state = AppState::new(test_config(upstream.path(), data.path())).unwrap();
+    let app = build_router(state);
+
+    // GET /mcp and DELETE /mcp return 405 Method Not Allowed (strictly stateless)
+    let (st_get, hdr_get, _) = send_json(&app, "GET", "/mcp", None, None).await;
+    assert_eq!(st_get, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(hdr_get.get(header::ALLOW).unwrap(), "POST");
+
+    let (st_del, _, _) = send_json(&app, "DELETE", "/mcp", None, None).await;
+    assert_eq!(st_del, StatusCode::METHOD_NOT_ALLOWED);
+
+    // 1. initialize -> protocolVersion 2026-07-28 + MCP-Protocol-Version header
+    let (st, hdrs, init_res) = send_json(
+        &app,
+        "POST",
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2026-07-28",
+                "capabilities": {},
+                "clientInfo": { "name": "test-client", "version": "1.0.0" }
+            }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hdrs.get("mcp-protocol-version").unwrap(), "2026-07-28");
+    assert_eq!(init_res["result"]["protocolVersion"], "2026-07-28");
+    assert_eq!(init_res["result"]["serverInfo"]["name"], "repodex");
+
+    // 2. notifications/initialized -> 202 Accepted
+    let (st, _, _) = send_json(
+        &app,
+        "POST",
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+
+    // 3. tools/list -> all 9 read-only tools
+    let (st, _, list_res) = send_json(
+        &app,
+        "POST",
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tools = list_res["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 9);
+    assert!(tools
+        .iter()
+        .all(|t| t["annotations"]["readOnlyHint"] == true));
+
+    // 4. tools/call -> get_code_diff returns structuredContent & isError: false
+    let (st, _, call_res) = send_json(
+        &app,
+        "POST",
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "get_code_diff",
+                "arguments": {
+                    "project_key": "PAY",
+                    "repo_slug": "payment-gateway",
+                    "base_ref": "main",
+                    "head_ref": "pr:42",
+                    "include_patch": false
+                }
+            }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(call_res["result"]["isError"], false);
+    assert_eq!(call_res["result"]["structuredContent"]["total_files"], 2);
+
+    // 5. tools/call domain error -> isError: true with actionable suggestion
+    let (st, _, err_call) = send_json(
+        &app,
+        "POST",
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "read_code_segment",
+                "arguments": {
+                    "project_key": "PAY",
+                    "repo_slug": "payment-gateway",
+                    "path": "src/main/java/com/example/PaymentService.java",
+                    "symbol_name": "PaymentService.charg"
+                }
+            }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(err_call["result"]["isError"], true);
+    assert_eq!(
+        err_call["result"]["structuredContent"]["error_code"],
+        "SYMBOL_NOT_FOUND"
+    );
+
+    // 6. JSON-RPC batch request
+    let (st, _, batch_res) = send_json(
+        &app,
+        "POST",
+        "/mcp",
+        Some(json!([
+            { "jsonrpc": "2.0", "id": "b1", "method": "ping" },
+            { "jsonrpc": "2.0", "method": "notifications/initialized" }
+        ])),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let arr = batch_res.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["id"], "b1");
+}

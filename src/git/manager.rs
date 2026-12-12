@@ -1,0 +1,767 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use chrono::{DateTime, Utc};
+use dashmap::DashMap;
+use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock};
+use tracing::{info, warn};
+
+use crate::config::Config;
+use crate::error::{AppError, AppResult};
+use crate::git::ops::{self, TreeEntry};
+use crate::models::{CachedRepoStatus, RepoTarget, StatusResponse};
+
+/// Unique identifier for a cached bare repository.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RepoKey {
+    pub project_key: String,
+    pub repo_slug: String,
+}
+
+impl RepoKey {
+    pub fn new(project_key: impl Into<String>, repo_slug: impl Into<String>) -> Self {
+        Self {
+            project_key: project_key.into(),
+            repo_slug: repo_slug.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RepoMeta {
+    path: PathBuf,
+    disk_usage_bytes: u64,
+    last_accessed_at: DateTime<Utc>,
+    last_accessed_instant: Instant,
+    ref_last_synced: HashMap<String, Instant>,
+}
+
+/// A read-locked handle to a ready bare repository at a specific resolved 40-char commit SHA.
+/// Holding this guard prevents the repository from being evicted while a read operation is in flight.
+pub struct ResolvedRepo {
+    pub repo_path: PathBuf,
+    pub remote_url: String,
+    pub resolved_commit: String,
+    _read_guard: OwnedRwLockReadGuard<()>,
+}
+
+/// A read-locked handle to a ready bare repository with two resolved 40-char commit SHAs (base & head).
+pub struct ResolvedDiffRepos {
+    pub repo_path: PathBuf,
+    pub remote_url: String,
+    pub base_commit: String,
+    pub head_commit: String,
+    _read_guard: OwnedRwLockReadGuard<()>,
+}
+
+/// Manages the bare-repository disk pool, lazy cloning, singleflight fetches, and LRU eviction.
+pub struct RepoManager {
+    config: Arc<Config>,
+    repos: DashMap<RepoKey, RepoMeta>,
+    /// Per-repo read/write lock: readers take shared read lock; clone/evict take exclusive write lock.
+    repo_rw_locks: DashMap<RepoKey, Arc<RwLock<()>>>,
+    /// Per-repo fetch mutex to coalesce concurrent clone/fetch calls for the same repository.
+    fetch_locks: DashMap<RepoKey, Arc<Mutex<()>>>,
+    /// Serializes disk-budget checks and LRU evictions when introducing a new repository.
+    budget_lock: Mutex<()>,
+}
+
+impl RepoManager {
+    /// Initialize the repository manager, ensuring `DATA_DIR` exists and indexing any pre-existing bare repos.
+    pub fn new(config: Arc<Config>) -> AppResult<Self> {
+        std::fs::create_dir_all(&config.data_dir).map_err(|e| AppError::Internal {
+            message: format!(
+                "Failed to create DATA_DIR '{}': {e}",
+                config.data_dir.display()
+            ),
+        })?;
+
+        let manager = Self {
+            config,
+            repos: DashMap::new(),
+            repo_rw_locks: DashMap::new(),
+            fetch_locks: DashMap::new(),
+            budget_lock: Mutex::new(()),
+        };
+        manager.scan_existing_repos();
+        Ok(manager)
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    fn repo_path(&self, key: &RepoKey) -> PathBuf {
+        self.config
+            .data_dir
+            .join(&key.project_key)
+            .join(format!("{}.git", key.repo_slug))
+    }
+
+    fn get_rw_lock(&self, key: &RepoKey) -> Arc<RwLock<()>> {
+        self.repo_rw_locks
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(RwLock::new(())))
+            .clone()
+    }
+
+    fn get_fetch_lock(&self, key: &RepoKey) -> Arc<Mutex<()>> {
+        self.fetch_locks
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Scan `DATA_DIR` on startup to recover metadata for already-cached bare repositories.
+    fn scan_existing_repos(&self) {
+        let Ok(projects) = std::fs::read_dir(&self.config.data_dir) else {
+            return;
+        };
+        let now_utc = Utc::now();
+        let now_inst = Instant::now();
+
+        for proj_entry in projects.flatten() {
+            let proj_path = proj_entry.path();
+            if !proj_path.is_dir() {
+                continue;
+            }
+            let Some(project_key) = proj_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Ok(repos) = std::fs::read_dir(&proj_path) else {
+                continue;
+            };
+            for repo_entry in repos.flatten() {
+                let repo_path = repo_entry.path();
+                if !repo_path.is_dir() {
+                    continue;
+                }
+                let Some(file_name) = repo_path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !file_name.ends_with(".git") || !repo_path.join("HEAD").exists() {
+                    continue;
+                }
+                let repo_slug = file_name.trim_end_matches(".git").to_string();
+                let disk_usage_bytes = ops::dir_size_bytes(&repo_path);
+
+                let modified_utc = repo_entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .map(DateTime::<Utc>::from)
+                    .unwrap_or(now_utc);
+                let elapsed = SystemTime::now()
+                    .duration_since(
+                        repo_entry
+                            .metadata()
+                            .and_then(|m| m.modified())
+                            .unwrap_or_else(|_| SystemTime::now()),
+                    )
+                    .unwrap_or_default();
+                let last_accessed_instant = now_inst.checked_sub(elapsed).unwrap_or(now_inst);
+
+                let key = RepoKey::new(project_key, repo_slug);
+                self.repos.insert(
+                    key,
+                    RepoMeta {
+                        path: repo_path,
+                        disk_usage_bytes,
+                        last_accessed_at: modified_utc,
+                        last_accessed_instant,
+                        ref_last_synced: HashMap::new(),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Ensure the bare repository is present and synced (respecting `SYNC_TTL_SECONDS` and singleflight),
+    /// update `last_accessed_at`, and resolve `target.git_ref` to a 40-character commit SHA.
+    pub async fn ensure_repo_and_resolve(&self, target: &RepoTarget) -> AppResult<ResolvedRepo> {
+        target.validate()?;
+
+        let key = RepoKey::new(&target.project_key, &target.repo_slug);
+        let remote_url = self
+            .config
+            .build_remote_url(&target.project_key, &target.repo_slug);
+        let repo_path = self.repo_path(&key);
+
+        // Step 1: Lazy clone if missing (coalesced per-repo).
+        let mut just_cloned = false;
+        if !self.repos.contains_key(&key) || !repo_path.join("HEAD").exists() {
+            let fetch_lock = self.get_fetch_lock(&key);
+            let _fetch_guard = fetch_lock.lock().await;
+
+            if !self.repos.contains_key(&key) || !repo_path.join("HEAD").exists() {
+                self.ensure_disk_budget_for_new_repo().await?;
+
+                let rw_lock = self.get_rw_lock(&key);
+                let _write_guard = rw_lock.write().await;
+
+                if let Some(parent) = repo_path.parent() {
+                    tokio::fs::create_dir_all(parent)
+                        .await
+                        .map_err(|e| AppError::Internal {
+                            message: format!("Failed to create project directory: {e}"),
+                        })?;
+                }
+
+                // Clone into a temporary directory and atomically rename on success.
+                let tmp_name = format!(
+                    "{}.git.tmp-{}",
+                    key.repo_slug,
+                    Utc::now().timestamp_nanos_opt().unwrap_or(0)
+                );
+                let tmp_path = repo_path
+                    .parent()
+                    .unwrap_or(&self.config.data_dir)
+                    .join(tmp_name);
+                if tmp_path.exists() {
+                    let _ = tokio::fs::remove_dir_all(&tmp_path).await;
+                }
+
+                info!(
+                    project = %key.project_key,
+                    repo = %key.repo_slug,
+                    "Lazily cloning bare repository"
+                );
+                if let Err(err) = ops::clone_bare(&self.config, &remote_url, &tmp_path).await {
+                    let _ = tokio::fs::remove_dir_all(&tmp_path).await;
+                    return Err(err);
+                }
+
+                if repo_path.exists() {
+                    let _ = tokio::fs::remove_dir_all(&repo_path).await;
+                }
+                tokio::fs::rename(&tmp_path, &repo_path)
+                    .await
+                    .map_err(|e| AppError::Internal {
+                        message: format!("Failed to move cloned bare repository into place: {e}"),
+                    })?;
+
+                let disk_usage_bytes = tokio::task::spawn_blocking({
+                    let p = repo_path.clone();
+                    move || ops::dir_size_bytes(&p)
+                })
+                .await
+                .unwrap_or(0);
+
+                let now_inst = Instant::now();
+                let mut ref_last_synced = HashMap::new();
+                ref_last_synced.insert("HEAD".to_string(), now_inst);
+
+                self.repos.insert(
+                    key.clone(),
+                    RepoMeta {
+                        path: repo_path.clone(),
+                        disk_usage_bytes,
+                        last_accessed_at: Utc::now(),
+                        last_accessed_instant: now_inst,
+                        ref_last_synced,
+                    },
+                );
+                just_cloned = true;
+            }
+        }
+
+        // Update access timestamp on every query.
+        self.touch_repo(&key);
+
+        // Step 2: Acquire a shared read lock so eviction cannot delete the repo mid-request.
+        let rw_lock = self.get_rw_lock(&key);
+        let read_guard = rw_lock.read_owned().await;
+
+        // Step 3: Resolve git_ref to a 40-char commit SHA (with TTL-gated, coalesced fetch).
+        let resolved_commit = self
+            .resolve_git_ref(
+                &key,
+                &repo_path,
+                &remote_url,
+                target.git_ref.as_deref(),
+                just_cloned,
+            )
+            .await?;
+
+        Ok(ResolvedRepo {
+            repo_path,
+            remote_url,
+            resolved_commit,
+            _read_guard: read_guard,
+        })
+    }
+
+    /// Resolve a requested `git_ref` (or `HEAD` when None) into a 40-char commit SHA.
+    async fn resolve_git_ref(
+        &self,
+        key: &RepoKey,
+        repo_path: &Path,
+        remote_url: &str,
+        git_ref: Option<&str>,
+        just_cloned: bool,
+    ) -> AppResult<String> {
+        let raw_ref = git_ref.map(str::trim).filter(|s| !s.is_empty());
+
+        // Fast path 1: 40-char commit SHA already present locally -> 0 ms network overhead!
+        if let Some(r) = raw_ref {
+            if ops::is_full_sha(r) && ops::commit_exists_locally(repo_path, r).await {
+                return Ok(r.to_ascii_lowercase());
+            }
+        }
+
+        let (cache_key, upstream_refspec, local_candidates) = build_ref_resolution_plan(raw_ref)?;
+
+        // Fast path 2: If within SYNC_TTL_SECONDS (or just cloned for HEAD), try local resolution first.
+        let ttl = Duration::from_secs(self.config.sync_ttl_seconds);
+        let is_fresh = if just_cloned && raw_ref.is_none() {
+            true
+        } else {
+            self.repos
+                .get(key)
+                .and_then(|meta| meta.ref_last_synced.get(&cache_key).copied())
+                .map(|last| last.elapsed() < ttl)
+                .unwrap_or(false)
+        };
+
+        if is_fresh {
+            if let Some(sha) = resolve_first_local(repo_path, &local_candidates).await {
+                return Ok(sha);
+            }
+        }
+
+        // Slow path: Coalesce upstream fetch under per-repo fetch lock.
+        let fetch_lock = self.get_fetch_lock(key);
+        let _fetch_guard = fetch_lock.lock().await;
+
+        // Re-check freshness after acquiring lock (singleflight coalescing).
+        let is_fresh_now = self
+            .repos
+            .get(key)
+            .and_then(|meta| meta.ref_last_synced.get(&cache_key).copied())
+            .map(|last| last.elapsed() < ttl)
+            .unwrap_or(false);
+
+        if is_fresh_now {
+            if let Some(sha) = resolve_first_local(repo_path, &local_candidates).await {
+                return Ok(sha);
+            }
+        }
+
+        if let Some(r) = raw_ref {
+            if ops::is_full_sha(r) && ops::commit_exists_locally(repo_path, r).await {
+                return Ok(r.to_ascii_lowercase());
+            }
+        }
+
+        // Execute upstream fetch.
+        ops::fetch_refspec(&self.config, repo_path, remote_url, &upstream_refspec).await?;
+
+        // For default HEAD fetch, persist FETCH_HEAD into refs/remotes/origin/HEAD for future TTL hits.
+        if raw_ref.is_none() {
+            if let Some(fetch_sha) = ops::rev_parse_commit(repo_path, "FETCH_HEAD").await {
+                let _ = ops::update_ref(repo_path, "refs/remotes/origin/HEAD", &fetch_sha).await;
+            }
+        }
+
+        // Refresh disk usage and sync timestamp.
+        let new_size = tokio::task::spawn_blocking({
+            let p = repo_path.to_path_buf();
+            move || ops::dir_size_bytes(&p)
+        })
+        .await
+        .unwrap_or(0);
+
+        if let Some(mut meta) = self.repos.get_mut(key) {
+            meta.ref_last_synced.insert(cache_key, Instant::now());
+            if new_size > 0 {
+                meta.disk_usage_bytes = new_size;
+            }
+        }
+
+        if let Some(r) = raw_ref {
+            if ops::is_full_sha(r) {
+                if ops::commit_exists_locally(repo_path, r).await {
+                    return Ok(r.to_ascii_lowercase());
+                }
+                return Err(AppError::RefNotFound {
+                    message: format!("Commit '{r}' was not found in repository."),
+                    suggestion: Some("Verify the 40-character commit SHA.".to_string()),
+                });
+            }
+        }
+
+        resolve_first_local(repo_path, &local_candidates)
+            .await
+            .ok_or_else(|| AppError::RefNotFound {
+                message: format!(
+                    "Could not resolve git_ref '{}' to a commit.",
+                    raw_ref.unwrap_or("HEAD")
+                ),
+                suggestion: Some(
+                    "Check that the branch, tag, commit SHA, or PR ref exists.".to_string(),
+                ),
+            })
+    }
+
+    /// Enforce `MAX_DISK_BUDGET_BYTES` before cloning a new repository.
+    /// Evicts oldest repositories idle for at least `IDLE_EVICTION_SECONDS`.
+    /// Returns `503 DISK_BUDGET_EXHAUSTED` with `Retry-After` if budget is full and no repo is evictable.
+    async fn ensure_disk_budget_for_new_repo(&self) -> AppResult<()> {
+        let _budget_guard = self.budget_lock.lock().await;
+        let max_budget = self.config.max_disk_budget_bytes;
+        let idle_threshold = Duration::from_secs(self.config.idle_eviction_seconds);
+
+        loop {
+            let mut entries: Vec<(RepoKey, u64, Instant)> = self
+                .repos
+                .iter()
+                .map(|r| (r.key().clone(), r.disk_usage_bytes, r.last_accessed_instant))
+                .collect();
+
+            let used_bytes: u64 = entries.iter().map(|(_, sz, _)| *sz).sum();
+            let count = entries.len() as u64;
+            let projected_new_repo = used_bytes.checked_div(count).unwrap_or(0);
+            let projected_total = used_bytes.saturating_add(projected_new_repo);
+
+            if used_bytes < max_budget && projected_total <= max_budget {
+                return Ok(());
+            }
+
+            // Sort oldest accessed first (LRU).
+            entries.sort_by_key(|(_, _, last_inst)| *last_inst);
+
+            let mut evicted_any = false;
+            for (candidate_key, size_bytes, last_inst) in &entries {
+                if last_inst.elapsed() < idle_threshold {
+                    continue;
+                }
+                // Try to acquire exclusive write lock without blocking active readers.
+                let rw_lock = self.get_rw_lock(candidate_key);
+                let Ok(_write_guard) = rw_lock.try_write() else {
+                    continue;
+                };
+
+                if let Some((_, removed_meta)) = self.repos.remove(candidate_key) {
+                    info!(
+                        project = %candidate_key.project_key,
+                        repo = %candidate_key.repo_slug,
+                        freed_bytes = size_bytes,
+                        "Evicting idle bare repository to free disk budget"
+                    );
+                    if let Err(e) = tokio::fs::remove_dir_all(&removed_meta.path).await {
+                        warn!(
+                            path = %removed_meta.path.display(),
+                            error = %e,
+                            "Failed to remove evicted repository directory"
+                        );
+                    }
+                    evicted_any = true;
+                    break;
+                }
+            }
+
+            if !evicted_any {
+                // Compute seconds until the oldest cached repo reaches IDLE_EVICTION_SECONDS.
+                let retry_after = entries
+                    .first()
+                    .map(|(_, _, oldest_inst)| {
+                        let elapsed = oldest_inst.elapsed();
+                        if elapsed >= idle_threshold {
+                            1
+                        } else {
+                            let rem = idle_threshold - elapsed;
+                            rem.as_secs().max(1)
+                        }
+                    })
+                    .unwrap_or(self.config.idle_eviction_seconds.max(1));
+
+                return Err(AppError::DiskBudgetExhausted {
+                    message: format!(
+                        "Disk budget exhausted ({used_bytes} / {max_budget} bytes used, {count} active repos). All cached repositories were accessed within the last {} seconds and cannot be evicted yet.",
+                        self.config.idle_eviction_seconds
+                    ),
+                    suggestion: Some(format!(
+                        "Retry after {retry_after} seconds once the oldest cached repository becomes eligible for LRU eviction."
+                    )),
+                    retry_after_seconds: retry_after,
+                });
+            }
+        }
+    }
+
+    fn touch_repo(&self, key: &RepoKey) {
+        if let Some(mut meta) = self.repos.get_mut(key) {
+            meta.last_accessed_at = Utc::now();
+            meta.last_accessed_instant = Instant::now();
+        }
+    }
+
+    /// Return current disk budget metrics and cached repository statuses for `GET /v1/status`.
+    pub fn status(&self) -> StatusResponse {
+        let idle_threshold = Duration::from_secs(self.config.idle_eviction_seconds);
+        let mut repos: Vec<CachedRepoStatus> = self
+            .repos
+            .iter()
+            .map(|entry| {
+                let key = entry.key();
+                let meta = entry.value();
+                CachedRepoStatus {
+                    project_key: key.project_key.clone(),
+                    repo_slug: key.repo_slug.clone(),
+                    disk_usage_bytes: meta.disk_usage_bytes,
+                    last_accessed_at: meta.last_accessed_at,
+                    evictable: meta.last_accessed_instant.elapsed() >= idle_threshold,
+                }
+            })
+            .collect();
+
+        repos.sort_by_key(|b| std::cmp::Reverse(b.last_accessed_at));
+        let used_bytes = repos.iter().map(|r| r.disk_usage_bytes).sum();
+
+        StatusResponse {
+            max_budget_bytes: self.config.max_disk_budget_bytes,
+            used_bytes,
+            cached_repos_count: repos.len(),
+            idle_eviction_seconds: self.config.idle_eviction_seconds,
+            repos,
+        }
+    }
+
+    /// List tree blobs for a resolved repo.
+    pub async fn list_tree(
+        &self,
+        resolved: &ResolvedRepo,
+        path_prefix: Option<&str>,
+    ) -> AppResult<Vec<TreeEntry>> {
+        ops::list_tree_blobs(&resolved.repo_path, &resolved.resolved_commit, path_prefix).await
+    }
+
+    /// Look up blob metadata for a single file path.
+    pub async fn get_file_meta(
+        &self,
+        resolved: &ResolvedRepo,
+        path: &str,
+    ) -> AppResult<Option<TreeEntry>> {
+        ops::get_file_blob_meta(&resolved.repo_path, &resolved.resolved_commit, path).await
+    }
+
+    /// Read a single text file's UTF-8 contents, enforcing `MAX_FILE_BYTES` and rejecting binary blobs.
+    pub async fn read_text_file(
+        &self,
+        resolved: &ResolvedRepo,
+        entry: &TreeEntry,
+    ) -> AppResult<String> {
+        if let Some(size) = entry.size_bytes {
+            if size as usize > self.config.max_file_bytes {
+                return Err(AppError::FileTooLarge {
+                    message: format!(
+                        "File '{}' is {} bytes, exceeding MAX_FILE_BYTES ({} bytes).",
+                        entry.path, size, self.config.max_file_bytes
+                    ),
+                    suggestion: Some(
+                        "Increase MAX_FILE_BYTES or inspect a smaller source file.".to_string(),
+                    ),
+                });
+            }
+        }
+
+        let bytes = ops::read_blob_bytes(
+            &self.config,
+            &resolved.repo_path,
+            &resolved.remote_url,
+            &entry.blob_sha,
+        )
+        .await?;
+
+        if bytes.len() > self.config.max_file_bytes {
+            return Err(AppError::FileTooLarge {
+                message: format!(
+                    "File '{}' is {} bytes, exceeding MAX_FILE_BYTES ({} bytes).",
+                    entry.path,
+                    bytes.len(),
+                    self.config.max_file_bytes
+                ),
+                suggestion: None,
+            });
+        }
+
+        if ops::is_likely_binary(&bytes) {
+            return Err(AppError::InvalidInput {
+                message: format!("File '{}' appears to be a binary file.", entry.path),
+                suggestion: Some("Select a UTF-8 text or source code file instead.".to_string()),
+            });
+        }
+
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Batch-read multiple blobs by SHA.
+    pub async fn read_blobs_batch(
+        &self,
+        resolved: &ResolvedRepo,
+        blob_shas: &[String],
+    ) -> AppResult<HashMap<String, Vec<u8>>> {
+        ops::read_blobs_batch(
+            &self.config,
+            &resolved.repo_path,
+            &resolved.remote_url,
+            blob_shas,
+            self.config.max_file_bytes,
+        )
+        .await
+    }
+
+    /// Ensure the bare repository is present and resolve both `base_ref` and `head_ref`
+    /// under a single read lock for diff operations.
+    pub async fn ensure_repo_and_resolve_pair(
+        &self,
+        project_key: &str,
+        repo_slug: &str,
+        base_ref: Option<&str>,
+        head_ref: &str,
+    ) -> AppResult<ResolvedDiffRepos> {
+        let base_target = RepoTarget {
+            project_key: project_key.to_string(),
+            repo_slug: repo_slug.to_string(),
+            git_ref: base_ref.map(str::to_string),
+        };
+        let head_target = RepoTarget {
+            project_key: project_key.to_string(),
+            repo_slug: repo_slug.to_string(),
+            git_ref: Some(head_ref.to_string()),
+        };
+        base_target.validate()?;
+        head_target.validate()?;
+
+        let resolved_base = self.ensure_repo_and_resolve(&base_target).await?;
+        let key = RepoKey::new(project_key, repo_slug);
+        let head_commit = self
+            .resolve_git_ref(
+                &key,
+                &resolved_base.repo_path,
+                &resolved_base.remote_url,
+                Some(head_ref),
+                false,
+            )
+            .await?;
+
+        Ok(ResolvedDiffRepos {
+            repo_path: resolved_base.repo_path,
+            remote_url: resolved_base.remote_url,
+            base_commit: resolved_base.resolved_commit,
+            head_commit,
+            _read_guard: resolved_base._read_guard,
+        })
+    }
+
+    /// Fast `git grep` pre-filter returning repository-relative paths containing `query`.
+    pub async fn grep_matching_files(
+        &self,
+        resolved: &ResolvedRepo,
+        query: &str,
+        is_regex: bool,
+    ) -> AppResult<Option<std::collections::HashSet<String>>> {
+        ops::grep_matching_files(
+            &resolved.repo_path,
+            &resolved.resolved_commit,
+            query,
+            is_regex,
+        )
+        .await
+    }
+
+    /// Run a structured unified diff between `base_commit` and `head_commit`.
+    pub async fn diff_commits(
+        &self,
+        resolved: &ResolvedDiffRepos,
+        context_lines: usize,
+    ) -> AppResult<Vec<ops::RawDiffFile>> {
+        ops::diff_commits(
+            &resolved.repo_path,
+            &resolved.base_commit,
+            &resolved.head_commit,
+            context_lines,
+        )
+        .await
+    }
+
+    /// Fetch commit history for a commit, optional file path, or exact line range.
+    pub async fn log_commits(
+        &self,
+        resolved: &ResolvedRepo,
+        path: Option<&str>,
+        line_range: Option<(usize, usize)>,
+        limit: usize,
+    ) -> AppResult<Vec<crate::models::CommitHistoryEntry>> {
+        ops::log_commits(
+            &resolved.repo_path,
+            &resolved.resolved_commit,
+            path,
+            line_range,
+            limit,
+        )
+        .await
+    }
+}
+
+/// Build `(sync_cache_key, upstream_fetch_refspec, local_rev_candidates)` for a requested `git_ref`.
+fn build_ref_resolution_plan(raw_ref: Option<&str>) -> AppResult<(String, String, Vec<String>)> {
+    let Some(r) = raw_ref else {
+        return Ok((
+            "HEAD".to_string(),
+            "HEAD".to_string(),
+            vec![
+                "refs/remotes/origin/HEAD".to_string(),
+                "FETCH_HEAD".to_string(),
+                "HEAD".to_string(),
+            ],
+        ));
+    };
+
+    if ops::is_full_sha(r) {
+        return Ok((r.to_ascii_lowercase(), r.to_string(), vec![r.to_string()]));
+    }
+
+    // Bitbucket PR shorthand: "pr:123" -> "refs/pull-requests/123/from"
+    if let Some(pr_id) = r.strip_prefix("pr:") {
+        if pr_id.is_empty() || !pr_id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(AppError::invalid_input(format!(
+                "Invalid PR shorthand '{r}': expected 'pr:<numeric_id>' (e.g. 'pr:123')."
+            )));
+        }
+        let local_ref = format!("refs/remotes/origin/pr/{pr_id}");
+        let refspec = format!("+refs/pull-requests/{pr_id}/from:{local_ref}");
+        return Ok((format!("pr:{pr_id}"), refspec, vec![local_ref]));
+    }
+
+    // Full ref path (e.g. "refs/pull-requests/123/from", "refs/heads/main", "refs/tags/v1.0")
+    if let Some(rest) = r.strip_prefix("refs/") {
+        let local_ref = format!("refs/remotes/origin/refs/{rest}");
+        let refspec = format!("+{r}:{local_ref}");
+        return Ok((r.to_string(), refspec, vec![local_ref, r.to_string()]));
+    }
+
+    // Branch or tag name (e.g. "main", "feature/v2", "v1.0.0")
+    let local_ref = format!("refs/remotes/origin/{r}");
+    let refspec = format!("+{r}:{local_ref}");
+    Ok((
+        r.to_string(),
+        refspec,
+        vec![
+            local_ref,
+            format!("refs/heads/{r}"),
+            format!("refs/tags/{r}"),
+            r.to_string(),
+        ],
+    ))
+}
+
+async fn resolve_first_local(repo_path: &Path, candidates: &[String]) -> Option<String> {
+    for candidate in candidates {
+        if let Some(sha) = ops::rev_parse_commit(repo_path, candidate).await {
+            return Some(sha);
+        }
+    }
+    None
+}

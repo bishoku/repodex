@@ -1,0 +1,27 @@
+services:
+  repodex:
+    build: .
+    image: repodex:local
+    ports:
+      - "8080:8080"
+    environment:
+      REPODEX_HOST: "0.0.0.0"
+      REPODEX_PORT: "8080"
+      GIT_BASE_URL: "${GIT_BASE_URL:-https://git.example.com}"
+      GIT_URL_TEMPLATE: "${GIT_URL_TEMPLATE:-{base_url}/scm/{project}/{repo}.git}"
+      GIT_AUTH_TOKEN: "${GIT_AUTH_TOKEN:-}"
+      GIT_AUTH_SCHEME: "${GIT_AUTH_SCHEME:-bearer}"
+      DATA_DIR: "/data/repos"
+      MAX_DISK_BUDGET_BYTES: "${MAX_DISK_BUDGET_BYTES:-5368709120}"
+      IDLE_EVICTION_SECONDS: "${IDLE_EVICTION_SECONDS:-1800}"
+      SYNC_TTL_SECONDS: "${SYNC_TTL_SECONDS:-60}"
+      MAX_FILE_BYTES: "${MAX_FILE_BYTES:-524288}"
+      SYMBOL_CACHE_MAX_ENTRIES: "${SYMBOL_CACHE_MAX_ENTRIES:-20000}"
+      API_AUTH_TOKEN: "${API_AUTH_TOKEN:-}"
+      LOG_FORMAT: "${LOG_FORMAT:-json}"
+    volumes:
+      - repodex_data:/data
+    restart: unless-stopped
+
+volumes:
+  repodex_data:

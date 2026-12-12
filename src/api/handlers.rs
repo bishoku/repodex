@@ -1,0 +1,1408 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::response::Html;
+use axum::Json;
+use globset::{Glob, GlobMatcher};
+use rayon::prelude::*;
+use regex::Regex;
+use utoipa::OpenApi;
+
+use crate::analysis::languages::SupportedLanguage;
+use crate::analysis::search;
+use crate::api::openapi::{ApiDoc, SCALAR_DOCS_HTML};
+use crate::api::AppState;
+use crate::error::{AppError, AppResult, ErrorResponse};
+use crate::git::ops;
+use crate::models::{
+    validate_repo_path, DependentFile, DependentsRequest, DependentsResponse, DiffFileEntry,
+    DiffFileStatus, DiffHunk, DiffRequest, DiffResponse, HealthResponse, HistoryRequest,
+    HistoryResponse, OutlineRequest, OutlineResponse, ReadBatchItemResult, ReadBatchRequest,
+    ReadBatchResponse, ReadRequest, ReadResponse, StatusResponse, SymbolMatch, SymbolSearchRequest,
+    SymbolSearchResponse, TreeRequest, TreeResponse, UsageSearchRequest, UsageSearchResponse,
+};
+
+const MAX_READ_LINES: usize = 400;
+const MAX_BATCH_ITEMS: usize = 20;
+
+/// Liveness and readiness probe verifying `git` availability and `DATA_DIR` write permissions.
+#[utoipa::path(
+    get,
+    path = "/healthz",
+    operation_id = "healthz",
+    tag = "Health & Operations",
+    responses(
+        (status = 200, description = "Service is healthy and ready to serve requests.", body = HealthResponse),
+        (status = 500, description = "Git binary missing or DATA_DIR is not writable.", body = ErrorResponse)
+    )
+)]
+pub async fn healthz(State(state): State<Arc<AppState>>) -> AppResult<Json<HealthResponse>> {
+    let git_version = ops::git_version().await?;
+
+    let probe_path = state
+        .config
+        .data_dir
+        .join(format!(".healthz-probe-{}", std::process::id()));
+    tokio::fs::write(&probe_path, b"ok")
+        .await
+        .map_err(|e| AppError::Internal {
+            message: format!(
+                "DATA_DIR '{}' is not writable: {e}",
+                state.config.data_dir.display()
+            ),
+        })?;
+    let _ = tokio::fs::remove_file(&probe_path).await;
+
+    Ok(Json(HealthResponse {
+        status: "ok".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        git_version,
+        uptime_seconds: state.started_at.elapsed().as_secs(),
+    }))
+}
+
+/// Serve the OpenAPI 3.1 JSON specification.
+pub async fn openapi_json() -> Json<utoipa::openapi::OpenApi> {
+    Json(ApiDoc::openapi())
+}
+
+/// Serve interactive API documentation UI powered by Scalar.
+pub async fn docs_ui() -> Html<&'static str> {
+    Html(SCALAR_DOCS_HTML)
+}
+
+/// Inspect bare-repository disk budget usage and cached repository eviction status.
+#[utoipa::path(
+    get,
+    path = "/v1/status",
+    operation_id = "get_status",
+    tag = "Health & Operations",
+    responses(
+        (status = 200, description = "Current disk budget metrics and cached repositories.", body = StatusResponse),
+        (status = 401, description = "Unauthorized.", body = ErrorResponse)
+    )
+)]
+pub async fn get_status(State(state): State<Arc<AppState>>) -> AppResult<Json<StatusResponse>> {
+    Ok(Json(state.repo_manager.status()))
+}
+
+// ============================================================================
+// POST /v1/code/tree
+// ============================================================================
+
+/// List file paths in a Git repository at a given ref without checking out a working tree.
+#[utoipa::path(
+    post,
+    path = "/v1/code/tree",
+    operation_id = "get_directory_tree",
+    tag = "Code Intelligence",
+    request_body = TreeRequest,
+    responses(
+        (status = 200, description = "Filtered repository file paths and resolved commit SHA.", body = TreeResponse),
+        (status = 400, description = "Invalid input parameters.", body = ErrorResponse),
+        (status = 404, description = "Repository or Git ref not found.", body = ErrorResponse),
+        (status = 503, description = "Disk budget exhausted; retry after Retry-After seconds.", body = ErrorResponse)
+    )
+)]
+pub async fn get_directory_tree(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TreeRequest>,
+) -> AppResult<Json<TreeResponse>> {
+    Ok(Json(exec_directory_tree(&state, req).await?))
+}
+
+pub async fn exec_directory_tree(state: &AppState, req: TreeRequest) -> AppResult<TreeResponse> {
+    let resolved = state
+        .repo_manager
+        .ensure_repo_and_resolve(&req.target)
+        .await?;
+
+    let prefix = req
+        .path_prefix
+        .as_deref()
+        .map(|p| p.trim().trim_matches('/'))
+        .unwrap_or("");
+    if !prefix.is_empty() {
+        validate_repo_path(prefix)?;
+    }
+
+    let max_depth = req.max_depth.unwrap_or(4).clamp(1, 15);
+    let limit = req.limit.unwrap_or(500).clamp(1, 5000);
+    let glob_matcher = compile_optional_glob(req.glob.as_deref())?;
+
+    let raw_entries = state
+        .repo_manager
+        .list_tree(
+            &resolved,
+            if prefix.is_empty() {
+                None
+            } else {
+                Some(prefix)
+            },
+        )
+        .await?;
+
+    let mut matched_paths: Vec<String> = raw_entries
+        .into_iter()
+        .map(|e| e.path)
+        .filter(|path| {
+            let rel = if prefix.is_empty() {
+                path.as_str()
+            } else {
+                path.strip_prefix(prefix)
+                    .and_then(|s| s.strip_prefix('/'))
+                    .unwrap_or(path.as_str())
+            };
+            let depth = rel.split('/').filter(|seg| !seg.is_empty()).count();
+            if depth > max_depth {
+                return false;
+            }
+            match_optional_glob(glob_matcher.as_ref(), path)
+        })
+        .collect();
+
+    matched_paths.sort();
+    let total_entries = matched_paths.len();
+    let truncated = total_entries > limit;
+    matched_paths.truncate(limit);
+
+    Ok(TreeResponse {
+        resolved_commit: resolved.resolved_commit,
+        total_entries,
+        truncated,
+        entries: matched_paths,
+    })
+}
+
+// ============================================================================
+// POST /v1/code/outline
+// ============================================================================
+
+/// Extract a token-saving Tree-sitter AST outline of a file (imports and symbol hierarchy with bodies stripped).
+#[utoipa::path(
+    post,
+    path = "/v1/code/outline",
+    operation_id = "get_file_outline",
+    tag = "Code Intelligence",
+    request_body = OutlineRequest,
+    responses(
+        (status = 200, description = "Structural AST outline of the requested file.", body = OutlineResponse),
+        (status = 400, description = "Invalid input or binary file.", body = ErrorResponse),
+        (status = 404, description = "Repository, Git ref, or file path not found.", body = ErrorResponse),
+        (status = 413, description = "File exceeds MAX_FILE_BYTES.", body = ErrorResponse),
+        (status = 503, description = "Disk budget exhausted.", body = ErrorResponse)
+    )
+)]
+pub async fn get_file_outline(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<OutlineRequest>,
+) -> AppResult<Json<OutlineResponse>> {
+    Ok(Json(exec_file_outline(&state, req).await?))
+}
+
+pub async fn exec_file_outline(
+    state: &AppState,
+    req: OutlineRequest,
+) -> AppResult<OutlineResponse> {
+    let path = validate_repo_path(&req.path)?;
+    let resolved = state
+        .repo_manager
+        .ensure_repo_and_resolve(&req.target)
+        .await?;
+
+    let meta = match state.repo_manager.get_file_meta(&resolved, &path).await? {
+        Some(m) => m,
+        None => {
+            return Err(path_not_found_with_suggestions(state, &resolved, &path).await);
+        }
+    };
+
+    let index = if let Some(cached) = state.symbol_cache.get(&meta.blob_sha) {
+        cached
+    } else {
+        let source = state.repo_manager.read_text_file(&resolved, &meta).await?;
+        let path_clone = path.clone();
+        let sha_clone = meta.blob_sha.clone();
+        let cache = Arc::clone(&state.symbol_cache);
+        tokio::task::spawn_blocking(move || cache.get_or_parse(&sha_clone, &path_clone, &source))
+            .await
+            .map_err(|e| AppError::Internal {
+                message: format!("Outline parsing task failed: {e}"),
+            })?
+    };
+
+    Ok(OutlineResponse {
+        resolved_commit: resolved.resolved_commit,
+        path,
+        language: index.language.clone(),
+        total_lines: index.total_lines,
+        imports: index.imports.clone(),
+        symbols: index.symbols.clone(),
+    })
+}
+
+// ============================================================================
+// POST /v1/code/read
+// ============================================================================
+
+/// Read a targeted code segment from a file by AST `symbol_name` or 1-based line range (max 400 lines).
+#[utoipa::path(
+    post,
+    path = "/v1/code/read",
+    operation_id = "read_code_segment",
+    tag = "Code Intelligence",
+    request_body = ReadRequest,
+    responses(
+        (status = 200, description = "Line-numbered source code segment.", body = ReadResponse),
+        (status = 400, description = "Invalid input or line range.", body = ErrorResponse),
+        (status = 404, description = "Repository, ref, file path, or symbol not found.", body = ErrorResponse),
+        (status = 413, description = "File exceeds MAX_FILE_BYTES.", body = ErrorResponse),
+        (status = 503, description = "Disk budget exhausted.", body = ErrorResponse)
+    )
+)]
+pub async fn read_code_segment(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ReadRequest>,
+) -> AppResult<Json<ReadResponse>> {
+    Ok(Json(exec_read_code_segment(&state, req).await?))
+}
+
+pub async fn exec_read_code_segment(state: &AppState, req: ReadRequest) -> AppResult<ReadResponse> {
+    let path = validate_repo_path(&req.path)?;
+    let resolved = state
+        .repo_manager
+        .ensure_repo_and_resolve(&req.target)
+        .await?;
+
+    let meta = match state.repo_manager.get_file_meta(&resolved, &path).await? {
+        Some(m) => m,
+        None => {
+            return Err(path_not_found_with_suggestions(state, &resolved, &path).await);
+        }
+    };
+
+    let source = state.repo_manager.read_text_file(&resolved, &meta).await?;
+    let (symbol_matched, start_line, end_line, total_lines, content) = resolve_read_slice(
+        &state.symbol_cache,
+        &meta.blob_sha,
+        &path,
+        &source,
+        req.symbol_name.as_deref(),
+        req.start_line,
+        req.end_line,
+    )
+    .await?;
+
+    Ok(ReadResponse {
+        resolved_commit: resolved.resolved_commit,
+        path,
+        symbol_matched,
+        start_line,
+        end_line,
+        total_lines,
+        content,
+    })
+}
+
+// ============================================================================
+// POST /v1/code/read_batch
+// ============================================================================
+
+/// Read up to 20 files, AST symbols, or line ranges in a single batched HTTP round-trip.
+#[utoipa::path(
+    post,
+    path = "/v1/code/read_batch",
+    operation_id = "read_code_batch",
+    tag = "Code Intelligence",
+    request_body = ReadBatchRequest,
+    responses(
+        (status = 200, description = "Ordered per-item read results (supports partial success).", body = ReadBatchResponse),
+        (status = 400, description = "Empty batch or exceeds 20 items.", body = ErrorResponse),
+        (status = 404, description = "Repository or Git ref not found.", body = ErrorResponse),
+        (status = 503, description = "Disk budget exhausted.", body = ErrorResponse)
+    )
+)]
+pub async fn read_code_batch(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ReadBatchRequest>,
+) -> AppResult<Json<ReadBatchResponse>> {
+    Ok(Json(exec_read_code_batch(&state, req).await?))
+}
+
+pub async fn exec_read_code_batch(
+    state: &AppState,
+    req: ReadBatchRequest,
+) -> AppResult<ReadBatchResponse> {
+    if req.items.is_empty() || req.items.len() > MAX_BATCH_ITEMS {
+        return Err(AppError::invalid_input(format!(
+            "Field 'items' must contain between 1 and {MAX_BATCH_ITEMS} read requests."
+        )));
+    }
+
+    let resolved = state
+        .repo_manager
+        .ensure_repo_and_resolve(&req.target)
+        .await?;
+
+    // Fetch the tree once to resolve all requested paths -> blob_shas in O(1).
+    let tree_entries = state.repo_manager.list_tree(&resolved, None).await?;
+    let all_paths: Vec<String> = tree_entries.iter().map(|e| e.path.clone()).collect();
+    let entry_map: HashMap<String, ops::TreeEntry> = tree_entries
+        .into_iter()
+        .map(|e| (e.path.clone(), e))
+        .collect();
+
+    let max_bytes = state.config.max_file_bytes as u64;
+    let mut shas_to_fetch = HashSet::new();
+    for item in &req.items {
+        if let Ok(clean_path) = validate_repo_path(&item.path) {
+            if let Some(meta) = entry_map.get(&clean_path) {
+                if meta.size_bytes.map(|s| s <= max_bytes).unwrap_or(true) {
+                    shas_to_fetch.insert(meta.blob_sha.clone());
+                }
+            }
+        }
+    }
+
+    let sha_list: Vec<String> = shas_to_fetch.into_iter().collect();
+    let blobs = state
+        .repo_manager
+        .read_blobs_batch(&resolved, &sha_list)
+        .await?;
+
+    let mut results = Vec::with_capacity(req.items.len());
+    for item in req.items {
+        let clean_path = match validate_repo_path(&item.path) {
+            Ok(p) => p,
+            Err(err) => {
+                results.push(ReadBatchItemResult {
+                    path: item.path,
+                    ok: false,
+                    symbol_matched: None,
+                    start_line: None,
+                    end_line: None,
+                    total_lines: None,
+                    content: None,
+                    error: Some(err.to_response_body()),
+                });
+                continue;
+            }
+        };
+
+        let Some(meta) = entry_map.get(&clean_path) else {
+            let closest = search::suggest_paths(&all_paths, &clean_path, 3);
+            let err = AppError::PathNotFound {
+                message: format!(
+                    "File '{clean_path}' was not found at commit '{}'.",
+                    resolved.resolved_commit
+                ),
+                suggestion: if closest.is_empty() {
+                    None
+                } else {
+                    Some(format!("Did you mean: {}?", closest.join(", ")))
+                },
+            };
+            results.push(ReadBatchItemResult {
+                path: clean_path,
+                ok: false,
+                symbol_matched: None,
+                start_line: None,
+                end_line: None,
+                total_lines: None,
+                content: None,
+                error: Some(err.to_response_body()),
+            });
+            continue;
+        };
+
+        if let Some(sz) = meta.size_bytes {
+            if sz > max_bytes {
+                let err = AppError::FileTooLarge {
+                    message: format!(
+                        "File '{clean_path}' is {sz} bytes, exceeding MAX_FILE_BYTES ({max_bytes})."
+                    ),
+                    suggestion: None,
+                };
+                results.push(ReadBatchItemResult {
+                    path: clean_path,
+                    ok: false,
+                    symbol_matched: None,
+                    start_line: None,
+                    end_line: None,
+                    total_lines: None,
+                    content: None,
+                    error: Some(err.to_response_body()),
+                });
+                continue;
+            }
+        }
+
+        let Some(raw_bytes) = blobs.get(&meta.blob_sha) else {
+            let err = AppError::InvalidInput {
+                message: format!(
+                    "File '{clean_path}' could not be read as UTF-8 text (possibly binary)."
+                ),
+                suggestion: None,
+            };
+            results.push(ReadBatchItemResult {
+                path: clean_path,
+                ok: false,
+                symbol_matched: None,
+                start_line: None,
+                end_line: None,
+                total_lines: None,
+                content: None,
+                error: Some(err.to_response_body()),
+            });
+            continue;
+        };
+
+        let source = String::from_utf8_lossy(raw_bytes);
+        match resolve_read_slice(
+            &state.symbol_cache,
+            &meta.blob_sha,
+            &clean_path,
+            &source,
+            item.symbol_name.as_deref(),
+            item.start_line,
+            item.end_line,
+        )
+        .await
+        {
+            Ok((symbol_matched, start_line, end_line, total_lines, content)) => {
+                results.push(ReadBatchItemResult {
+                    path: clean_path,
+                    ok: true,
+                    symbol_matched,
+                    start_line: Some(start_line),
+                    end_line: Some(end_line),
+                    total_lines: Some(total_lines),
+                    content: Some(content),
+                    error: None,
+                });
+            }
+            Err(err) => {
+                results.push(ReadBatchItemResult {
+                    path: clean_path,
+                    ok: false,
+                    symbol_matched: None,
+                    start_line: None,
+                    end_line: None,
+                    total_lines: None,
+                    content: None,
+                    error: Some(err.to_response_body()),
+                });
+            }
+        }
+    }
+
+    Ok(ReadBatchResponse {
+        resolved_commit: resolved.resolved_commit,
+        results,
+    })
+}
+
+// ============================================================================
+// POST /v1/code/symbols (Parallelized with Rayon)
+// ============================================================================
+
+/// Search AST symbol definitions across all supported source files in the repository, ignoring comments and strings.
+#[utoipa::path(
+    post,
+    path = "/v1/code/symbols",
+    operation_id = "search_symbols",
+    tag = "Code Intelligence",
+    request_body = SymbolSearchRequest,
+    responses(
+        (status = 200, description = "Matching AST symbol definitions across the repository.", body = SymbolSearchResponse),
+        (status = 400, description = "Invalid query or glob.", body = ErrorResponse),
+        (status = 404, description = "Repository or Git ref not found.", body = ErrorResponse),
+        (status = 503, description = "Disk budget exhausted.", body = ErrorResponse)
+    )
+)]
+pub async fn search_symbols(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SymbolSearchRequest>,
+) -> AppResult<Json<SymbolSearchResponse>> {
+    Ok(Json(exec_search_symbols(&state, req).await?))
+}
+
+pub async fn exec_search_symbols(
+    state: &AppState,
+    req: SymbolSearchRequest,
+) -> AppResult<SymbolSearchResponse> {
+    let query = req.query.trim();
+    if query.is_empty() {
+        return Err(AppError::invalid_input("Field 'query' must not be empty."));
+    }
+    let query_lower = query.to_ascii_lowercase();
+    let limit = req.limit.unwrap_or(30).clamp(1, 100);
+    let glob_matcher = compile_optional_glob(req.path_glob.as_deref())?;
+
+    let resolved = state
+        .repo_manager
+        .ensure_repo_and_resolve(&req.target)
+        .await?;
+
+    let max_bytes = state.config.max_file_bytes as u64;
+    let entries = state.repo_manager.list_tree(&resolved, None).await?;
+
+    let candidate_entries: Vec<_> = entries
+        .into_iter()
+        .filter(|e| {
+            SupportedLanguage::from_path(&e.path).is_ast_supported()
+                && e.size_bytes.map(|s| s <= max_bytes).unwrap_or(true)
+                && match_optional_glob(glob_matcher.as_ref(), &e.path)
+        })
+        .collect();
+
+    let mut missing_shas_set = HashSet::new();
+    for entry in &candidate_entries {
+        if state.symbol_cache.get(&entry.blob_sha).is_none() {
+            missing_shas_set.insert(entry.blob_sha.clone());
+        }
+    }
+    let missing_shas: Vec<String> = missing_shas_set.into_iter().collect();
+    let fetched_blobs = state
+        .repo_manager
+        .read_blobs_batch(&resolved, &missing_shas)
+        .await?;
+
+    let cache = Arc::clone(&state.symbol_cache);
+    let kinds = req.kinds.clone();
+    let match_mode = req.match_mode;
+
+    let mut all_matches: Vec<SymbolMatch> = tokio::task::spawn_blocking(move || {
+        candidate_entries
+            .par_iter()
+            .flat_map_iter(|entry| {
+                let index = if let Some(cached) = cache.get(&entry.blob_sha) {
+                    cached
+                } else if let Some(bytes) = fetched_blobs.get(&entry.blob_sha) {
+                    let source = String::from_utf8_lossy(bytes);
+                    cache.get_or_parse(&entry.blob_sha, &entry.path, &source)
+                } else {
+                    return Vec::new();
+                };
+
+                search::flatten_symbols(&index.symbols)
+                    .into_iter()
+                    .filter(|sym| {
+                        search::matches_symbol_query(
+                            sym,
+                            &query_lower,
+                            match_mode,
+                            kinds.as_deref(),
+                        )
+                    })
+                    .map(|sym| SymbolMatch {
+                        path: entry.path.clone(),
+                        name: sym.name.clone(),
+                        qualified_name: sym.qualified_name.clone(),
+                        kind: sym.kind,
+                        signature: sym.signature.clone(),
+                        start_line: sym.start_line,
+                        end_line: sym.end_line,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| AppError::Internal {
+        message: format!("Symbol search task failed: {e}"),
+    })?;
+
+    all_matches.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then_with(|| a.start_line.cmp(&b.start_line))
+    });
+
+    let total_matches = all_matches.len();
+    let truncated = total_matches > limit;
+    all_matches.truncate(limit);
+
+    Ok(SymbolSearchResponse {
+        resolved_commit: resolved.resolved_commit,
+        total_matches,
+        truncated,
+        matches: all_matches,
+    })
+}
+
+// ============================================================================
+// POST /v1/code/usages (`git grep` pre-filtering + Rayon parallel AST filter)
+// ============================================================================
+
+/// Find references/usages of an identifier or regex across the repository with `git grep` pre-filtering and Tree-sitter AST scope filtering.
+#[utoipa::path(
+    post,
+    path = "/v1/code/usages",
+    operation_id = "find_code_usages",
+    tag = "Code Intelligence",
+    request_body = UsageSearchRequest,
+    responses(
+        (status = 200, description = "Matching code usages with enclosing symbol context and line-numbered snippets.", body = UsageSearchResponse),
+        (status = 400, description = "Invalid query, regex, or glob.", body = ErrorResponse),
+        (status = 404, description = "Repository or Git ref not found.", body = ErrorResponse),
+        (status = 503, description = "Disk budget exhausted.", body = ErrorResponse)
+    )
+)]
+pub async fn find_code_usages(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UsageSearchRequest>,
+) -> AppResult<Json<UsageSearchResponse>> {
+    Ok(Json(exec_find_code_usages(&state, req).await?))
+}
+
+pub async fn exec_find_code_usages(
+    state: &AppState,
+    req: UsageSearchRequest,
+) -> AppResult<UsageSearchResponse> {
+    let query = req.query.trim();
+    if query.is_empty() {
+        return Err(AppError::invalid_input("Field 'query' must not be empty."));
+    }
+
+    let pattern = if req.is_regex {
+        query.to_string()
+    } else {
+        regex::escape(query)
+    };
+    let regex = Regex::new(&pattern).map_err(|e| AppError::InvalidInput {
+        message: format!("Invalid regex pattern '{query}': {e}"),
+        suggestion: Some(
+            "Fix the regular expression syntax or set is_regex to false for literal matching."
+                .to_string(),
+        ),
+    })?;
+
+    let context_lines = req.context_lines.unwrap_or(2).min(5);
+    let limit = req.limit.unwrap_or(40).clamp(1, 100);
+    let glob_matcher = compile_optional_glob(req.path_glob.as_deref())?;
+
+    let resolved = state
+        .repo_manager
+        .ensure_repo_and_resolve(&req.target)
+        .await?;
+
+    // Fast pre-filter: run `git grep -l -I -z` natively over Git packfiles to narrow down candidate files.
+    let grep_candidates = state
+        .repo_manager
+        .grep_matching_files(&resolved, query, req.is_regex)
+        .await?;
+
+    if let Some(ref matched) = grep_candidates {
+        if matched.is_empty() {
+            return Ok(UsageSearchResponse {
+                resolved_commit: resolved.resolved_commit,
+                total_matches: 0,
+                truncated: false,
+                usages: Vec::new(),
+            });
+        }
+    }
+
+    let max_bytes = state.config.max_file_bytes as u64;
+    let entries = state.repo_manager.list_tree(&resolved, None).await?;
+
+    let candidate_entries: Vec<_> = entries
+        .into_iter()
+        .filter(|e| {
+            if let Some(ref matched) = grep_candidates {
+                if !matched.contains(&e.path) {
+                    return false;
+                }
+            }
+            e.size_bytes.map(|s| s <= max_bytes).unwrap_or(true)
+                && match_optional_glob(glob_matcher.as_ref(), &e.path)
+        })
+        .collect();
+
+    let unique_shas: Vec<String> = candidate_entries
+        .iter()
+        .map(|e| e.blob_sha.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+
+    let fetched_blobs = state
+        .repo_manager
+        .read_blobs_batch(&resolved, &unique_shas)
+        .await?;
+
+    let cache = Arc::clone(&state.symbol_cache);
+    let scope_filter = req.scope_filter;
+
+    let mut all_usages = tokio::task::spawn_blocking(move || {
+        candidate_entries
+            .par_iter()
+            .flat_map_iter(|entry| {
+                let Some(bytes) = fetched_blobs.get(&entry.blob_sha) else {
+                    return Vec::new();
+                };
+                let source = String::from_utf8_lossy(bytes);
+                if !regex.is_match(&source) {
+                    return Vec::new();
+                }
+                let index = cache.get_or_parse(&entry.blob_sha, &entry.path, &source);
+                search::find_usages_in_file(
+                    &entry.path,
+                    &source,
+                    &index.symbols,
+                    &regex,
+                    scope_filter,
+                    context_lines,
+                )
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| AppError::Internal {
+        message: format!("Usage search task failed: {e}"),
+    })?;
+
+    all_usages.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
+
+    let total_matches = all_usages.len();
+    let truncated = total_matches > limit;
+    all_usages.truncate(limit);
+
+    Ok(UsageSearchResponse {
+        resolved_commit: resolved.resolved_commit,
+        total_matches,
+        truncated,
+        usages: all_usages,
+    })
+}
+
+// ============================================================================
+// POST /v1/code/diff (AST-aware PR / Commit Diff)
+// ============================================================================
+
+/// Compare two Git refs (`base_ref` vs `head_ref`) and enrich every diff hunk with affected AST symbols.
+#[utoipa::path(
+    post,
+    path = "/v1/code/diff",
+    operation_id = "get_code_diff",
+    tag = "Code Intelligence",
+    request_body = DiffRequest,
+    responses(
+        (status = 200, description = "Structured diff enriched with affected AST symbols per hunk.", body = DiffResponse),
+        (status = 400, description = "Invalid input parameters.", body = ErrorResponse),
+        (status = 404, description = "Repository or Git ref not found.", body = ErrorResponse),
+        (status = 503, description = "Disk budget exhausted.", body = ErrorResponse)
+    )
+)]
+pub async fn get_code_diff(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DiffRequest>,
+) -> AppResult<Json<DiffResponse>> {
+    Ok(Json(exec_code_diff(&state, req).await?))
+}
+
+pub async fn exec_code_diff(state: &AppState, req: DiffRequest) -> AppResult<DiffResponse> {
+    let context_lines = req.context_lines.unwrap_or(3).min(10);
+    let limit_files = req.limit_files.unwrap_or(50).clamp(1, 200);
+    let glob_matcher = compile_optional_glob(req.path_glob.as_deref())?;
+
+    let resolved = state
+        .repo_manager
+        .ensure_repo_and_resolve_pair(
+            &req.project_key,
+            &req.repo_slug,
+            req.base_ref.as_deref(),
+            &req.head_ref,
+        )
+        .await?;
+
+    let raw_files = state
+        .repo_manager
+        .diff_commits(&resolved, context_lines)
+        .await?;
+
+    let mut filtered: Vec<_> = raw_files
+        .into_iter()
+        .filter(|f| match_optional_glob(glob_matcher.as_ref(), &f.path))
+        .collect();
+
+    let total_files = filtered.len();
+    let truncated = total_files > limit_files;
+    filtered.truncate(limit_files);
+
+    // Fetch AST symbols for changed files (head commit for Added/Modified/Renamed, base commit for Deleted).
+    let head_tree = ops::list_tree_blobs(&resolved.repo_path, &resolved.head_commit, None).await?;
+    let head_map: HashMap<String, ops::TreeEntry> =
+        head_tree.into_iter().map(|e| (e.path.clone(), e)).collect();
+
+    let has_deleted = filtered
+        .iter()
+        .any(|f| matches!(f.status, DiffFileStatus::Deleted));
+    let base_map: HashMap<String, ops::TreeEntry> = if has_deleted {
+        ops::list_tree_blobs(&resolved.repo_path, &resolved.base_commit, None)
+            .await?
+            .into_iter()
+            .map(|e| (e.path.clone(), e))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
+    let max_bytes = state.config.max_file_bytes as u64;
+    let mut shas_to_fetch = HashSet::new();
+    let mut file_blob_meta: HashMap<String, ops::TreeEntry> = HashMap::new();
+
+    for f in &filtered {
+        if !SupportedLanguage::from_path(&f.path).is_ast_supported() {
+            continue;
+        }
+        let entry = match f.status {
+            DiffFileStatus::Deleted => base_map.get(&f.path),
+            _ => head_map.get(&f.path),
+        };
+        if let Some(meta) = entry {
+            if meta.size_bytes.map(|s| s <= max_bytes).unwrap_or(true) {
+                if state.symbol_cache.get(&meta.blob_sha).is_none() {
+                    shas_to_fetch.insert(meta.blob_sha.clone());
+                }
+                file_blob_meta.insert(f.path.clone(), meta.clone());
+            }
+        }
+    }
+
+    let sha_list: Vec<String> = shas_to_fetch.into_iter().collect();
+    let fetched_blobs = ops::read_blobs_batch(
+        state.repo_manager.config(),
+        &resolved.repo_path,
+        &resolved.remote_url,
+        &sha_list,
+        state.config.max_file_bytes,
+    )
+    .await?;
+
+    let cache = Arc::clone(&state.symbol_cache);
+    let include_patch = req.include_patch;
+
+    let files: Vec<DiffFileEntry> = tokio::task::spawn_blocking(move || {
+        filtered
+            .into_par_iter()
+            .map(|raw| {
+                let symbols = file_blob_meta.get(&raw.path).and_then(|meta| {
+                    if let Some(cached) = cache.get(&meta.blob_sha) {
+                        Some(cached)
+                    } else {
+                        fetched_blobs.get(&meta.blob_sha).map(|bytes| {
+                            let source = String::from_utf8_lossy(bytes);
+                            cache.get_or_parse(&meta.blob_sha, &raw.path, &source)
+                        })
+                    }
+                });
+
+                let mut file_affected = Vec::new();
+                let hunks: Vec<DiffHunk> = raw
+                    .hunks
+                    .into_iter()
+                    .map(|h| {
+                        let affected = if let Some(ref idx) = symbols {
+                            let (start, len) = match raw.status {
+                                DiffFileStatus::Deleted => (h.old_start, h.old_lines),
+                                _ => (h.new_start, h.new_lines),
+                            };
+                            if start > 0 {
+                                let end = start.saturating_add(len.saturating_sub(1));
+                                search::find_symbols_overlapping_range(&idx.symbols, start, end)
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        file_affected.extend(affected.iter().cloned());
+                        DiffHunk {
+                            old_start: h.old_start,
+                            old_lines: h.old_lines,
+                            new_start: h.new_start,
+                            new_lines: h.new_lines,
+                            header: h.header,
+                            affected_symbols: affected,
+                            patch: if include_patch { Some(h.patch) } else { None },
+                        }
+                    })
+                    .collect();
+
+                file_affected.sort();
+                file_affected.dedup();
+
+                DiffFileEntry {
+                    path: raw.path,
+                    old_path: raw.old_path,
+                    status: raw.status,
+                    additions: raw.additions,
+                    deletions: raw.deletions,
+                    affected_symbols: file_affected,
+                    hunks,
+                }
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| AppError::Internal {
+        message: format!("Diff AST enrichment task failed: {e}"),
+    })?;
+
+    let total_additions = files.iter().map(|f| f.additions).sum();
+    let total_deletions = files.iter().map(|f| f.deletions).sum();
+
+    Ok(DiffResponse {
+        base_commit: resolved.base_commit,
+        head_commit: resolved.head_commit,
+        total_files,
+        truncated,
+        total_additions,
+        total_deletions,
+        files,
+    })
+}
+
+// ============================================================================
+// POST /v1/code/history (Commit / File / AST Symbol History)
+// ============================================================================
+
+/// Inspect commit history for a repository, specific file, or exact AST symbol span (`git log -L`).
+#[utoipa::path(
+    post,
+    path = "/v1/code/history",
+    operation_id = "get_code_history",
+    tag = "Code Intelligence",
+    request_body = HistoryRequest,
+    responses(
+        (status = 200, description = "Commit history entries in reverse chronological order.", body = HistoryResponse),
+        (status = 400, description = "Invalid input (e.g. symbol_name without path).", body = ErrorResponse),
+        (status = 404, description = "Repository, ref, file path, or symbol not found.", body = ErrorResponse),
+        (status = 503, description = "Disk budget exhausted.", body = ErrorResponse)
+    )
+)]
+pub async fn get_code_history(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<HistoryRequest>,
+) -> AppResult<Json<HistoryResponse>> {
+    Ok(Json(exec_code_history(&state, req).await?))
+}
+
+pub async fn exec_code_history(
+    state: &AppState,
+    req: HistoryRequest,
+) -> AppResult<HistoryResponse> {
+    let limit = req.limit.unwrap_or(10).clamp(1, 50);
+
+    let clean_path = match req.path.as_deref() {
+        Some(p) if !p.trim().is_empty() => Some(validate_repo_path(p)?),
+        _ => None,
+    };
+
+    if req.symbol_name.is_some() && clean_path.is_none() {
+        return Err(AppError::invalid_input(
+            "Field 'path' is required when 'symbol_name' is specified.",
+        ));
+    }
+
+    let resolved = state
+        .repo_manager
+        .ensure_repo_and_resolve(&req.target)
+        .await?;
+
+    let mut symbol_matched = None;
+    let mut line_range = None;
+
+    if let Some(ref path) = clean_path {
+        let meta = match state.repo_manager.get_file_meta(&resolved, path).await? {
+            Some(m) => m,
+            None => {
+                return Err(path_not_found_with_suggestions(state, &resolved, path).await);
+            }
+        };
+
+        if let Some(ref sym_query) = req.symbol_name {
+            let sym_query = sym_query.trim();
+            if sym_query.is_empty() {
+                return Err(AppError::invalid_input(
+                    "Field 'symbol_name' must not be empty when provided.",
+                ));
+            }
+            let index = if let Some(cached) = state.symbol_cache.get(&meta.blob_sha) {
+                cached
+            } else {
+                let source = state.repo_manager.read_text_file(&resolved, &meta).await?;
+                let path_clone = path.clone();
+                let sha_clone = meta.blob_sha.clone();
+                let cache = Arc::clone(&state.symbol_cache);
+                tokio::task::spawn_blocking(move || {
+                    cache.get_or_parse(&sha_clone, &path_clone, &source)
+                })
+                .await
+                .map_err(|e| AppError::Internal {
+                    message: format!("Symbol parsing task failed: {e}"),
+                })?
+            };
+
+            match search::find_symbol_in_file(&index.symbols, sym_query) {
+                Some(sym) => {
+                    symbol_matched = Some(sym.qualified_name.clone());
+                    line_range = Some((sym.start_line.max(1), sym.end_line.max(sym.start_line)));
+                }
+                None => {
+                    let suggestions = search::suggest_symbols(&index.symbols, sym_query, 3);
+                    return Err(AppError::SymbolNotFound {
+                        message: format!("Symbol '{sym_query}' was not found in '{path}'."),
+                        suggestion: if suggestions.is_empty() {
+                            None
+                        } else {
+                            Some(format!("Did you mean: {}?", suggestions.join(", ")))
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    let commits = state
+        .repo_manager
+        .log_commits(&resolved, clean_path.as_deref(), line_range, limit)
+        .await?;
+
+    Ok(HistoryResponse {
+        resolved_commit: resolved.resolved_commit,
+        path: clean_path,
+        symbol_matched,
+        commits,
+    })
+}
+
+// ============================================================================
+// POST /v1/code/dependents (Import Reverse-Index Discovery)
+// ============================================================================
+
+/// Find files whose import/use statements reference a target file, module, or symbol.
+#[utoipa::path(
+    post,
+    path = "/v1/code/dependents",
+    operation_id = "find_file_dependents",
+    tag = "Code Intelligence",
+    request_body = DependentsRequest,
+    responses(
+        (status = 200, description = "Files importing the target file, module, or symbol.", body = DependentsResponse),
+        (status = 400, description = "Missing both path and query, or invalid glob.", body = ErrorResponse),
+        (status = 404, description = "Repository, ref, or target path not found.", body = ErrorResponse),
+        (status = 503, description = "Disk budget exhausted.", body = ErrorResponse)
+    )
+)]
+pub async fn find_file_dependents(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DependentsRequest>,
+) -> AppResult<Json<DependentsResponse>> {
+    Ok(Json(exec_find_file_dependents(&state, req).await?))
+}
+
+pub async fn exec_find_file_dependents(
+    state: &AppState,
+    req: DependentsRequest,
+) -> AppResult<DependentsResponse> {
+    let target_path = match req.path.as_deref() {
+        Some(p) if !p.trim().is_empty() => Some(validate_repo_path(p)?),
+        _ => None,
+    };
+    let explicit_query = req
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if target_path.is_none() && explicit_query.is_none() {
+        return Err(AppError::invalid_input(
+            "At least one of 'path' or 'query' must be provided.",
+        ));
+    }
+
+    let limit = req.limit.unwrap_or(50).clamp(1, 200);
+    let glob_matcher = compile_optional_glob(req.path_glob.as_deref())?;
+
+    let resolved = state
+        .repo_manager
+        .ensure_repo_and_resolve(&req.target)
+        .await?;
+
+    let mut tokens = Vec::new();
+    if let Some(q) = explicit_query {
+        tokens.push(q);
+    }
+
+    if let Some(ref p) = target_path {
+        let meta = match state.repo_manager.get_file_meta(&resolved, p).await? {
+            Some(m) => m,
+            None => {
+                return Err(path_not_found_with_suggestions(state, &resolved, p).await);
+            }
+        };
+        let index = if let Some(cached) = state.symbol_cache.get(&meta.blob_sha) {
+            cached
+        } else {
+            let source = state.repo_manager.read_text_file(&resolved, &meta).await?;
+            let path_clone = p.clone();
+            let sha_clone = meta.blob_sha.clone();
+            let cache = Arc::clone(&state.symbol_cache);
+            tokio::task::spawn_blocking(move || {
+                cache.get_or_parse(&sha_clone, &path_clone, &source)
+            })
+            .await
+            .map_err(|e| AppError::Internal {
+                message: format!("Target file parse failed: {e}"),
+            })?
+        };
+        for tok in search::derive_import_tokens(p, &index.symbols) {
+            if !tokens.contains(&tok) {
+                tokens.push(tok);
+            }
+        }
+    }
+
+    if tokens.is_empty() {
+        return Ok(DependentsResponse {
+            resolved_commit: resolved.resolved_commit,
+            matched_tokens: Vec::new(),
+            total_dependents: 0,
+            truncated: false,
+            dependents: Vec::new(),
+        });
+    }
+
+    let max_bytes = state.config.max_file_bytes as u64;
+    let entries = state.repo_manager.list_tree(&resolved, None).await?;
+
+    let candidate_entries: Vec<_> = entries
+        .into_iter()
+        .filter(|e| {
+            if target_path.as_deref() == Some(e.path.as_str()) {
+                return false;
+            }
+            SupportedLanguage::from_path(&e.path).is_ast_supported()
+                && e.size_bytes.map(|s| s <= max_bytes).unwrap_or(true)
+                && match_optional_glob(glob_matcher.as_ref(), &e.path)
+        })
+        .collect();
+
+    let mut missing_shas_set = HashSet::new();
+    for entry in &candidate_entries {
+        if state.symbol_cache.get(&entry.blob_sha).is_none() {
+            missing_shas_set.insert(entry.blob_sha.clone());
+        }
+    }
+    let missing_shas: Vec<String> = missing_shas_set.into_iter().collect();
+    let fetched_blobs = state
+        .repo_manager
+        .read_blobs_batch(&resolved, &missing_shas)
+        .await?;
+
+    let cache = Arc::clone(&state.symbol_cache);
+    let tokens_clone = tokens.clone();
+
+    let mut dependents: Vec<DependentFile> = tokio::task::spawn_blocking(move || {
+        candidate_entries
+            .par_iter()
+            .filter_map(|entry| {
+                let index = if let Some(cached) = cache.get(&entry.blob_sha) {
+                    cached
+                } else if let Some(bytes) = fetched_blobs.get(&entry.blob_sha) {
+                    let source = String::from_utf8_lossy(bytes);
+                    cache.get_or_parse(&entry.blob_sha, &entry.path, &source)
+                } else {
+                    return None;
+                };
+
+                let matched_imports: Vec<String> = index
+                    .imports
+                    .iter()
+                    .filter(|imp| {
+                        tokens_clone
+                            .iter()
+                            .any(|tok| search::import_matches_token(imp, tok))
+                    })
+                    .cloned()
+                    .collect();
+
+                if matched_imports.is_empty() {
+                    None
+                } else {
+                    Some(DependentFile {
+                        path: entry.path.clone(),
+                        matched_imports,
+                    })
+                }
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| AppError::Internal {
+        message: format!("Dependents scan failed: {e}"),
+    })?;
+
+    dependents.sort_by(|a, b| a.path.cmp(&b.path));
+    let total_dependents = dependents.len();
+    let truncated = total_dependents > limit;
+    dependents.truncate(limit);
+
+    Ok(DependentsResponse {
+        resolved_commit: resolved.resolved_commit,
+        matched_tokens: tokens,
+        total_dependents,
+        truncated,
+        dependents,
+    })
+}
+
+// ============================================================================
+// Shared Helpers
+// ============================================================================
+
+async fn resolve_read_slice(
+    symbol_cache: &Arc<crate::analysis::SymbolCache>,
+    blob_sha: &str,
+    path: &str,
+    source: &str,
+    symbol_name: Option<&str>,
+    start_line_opt: Option<usize>,
+    end_line_opt: Option<usize>,
+) -> AppResult<(Option<String>, usize, usize, usize, String)> {
+    let total_lines = crate::analysis::outline::count_lines(source);
+
+    let (symbol_matched, start_line, end_line) = if let Some(sym_query) = symbol_name {
+        let sym_query = sym_query.trim();
+        if sym_query.is_empty() {
+            return Err(AppError::invalid_input(
+                "Field 'symbol_name' must not be empty when provided.",
+            ));
+        }
+
+        let index = if let Some(cached) = symbol_cache.get(blob_sha) {
+            cached
+        } else {
+            let path_clone = path.to_string();
+            let sha_clone = blob_sha.to_string();
+            let source_clone = source.to_string();
+            let cache = Arc::clone(symbol_cache);
+            tokio::task::spawn_blocking(move || {
+                cache.get_or_parse(&sha_clone, &path_clone, &source_clone)
+            })
+            .await
+            .map_err(|e| AppError::Internal {
+                message: format!("Symbol parsing task failed: {e}"),
+            })?
+        };
+
+        match search::find_symbol_in_file(&index.symbols, sym_query) {
+            Some(sym) => {
+                let start = sym.start_line.max(1);
+                let end = sym.end_line.min(start + MAX_READ_LINES - 1).max(start);
+                (Some(sym.qualified_name.clone()), start, end)
+            }
+            None => {
+                let suggestions = search::suggest_symbols(&index.symbols, sym_query, 3);
+                let suggestion = if suggestions.is_empty() {
+                    Some(
+                        "Call POST /v1/code/outline to inspect all available symbols in this file."
+                            .to_string(),
+                    )
+                } else {
+                    Some(format!("Did you mean: {}?", suggestions.join(", ")))
+                };
+                return Err(AppError::SymbolNotFound {
+                    message: format!("Symbol '{sym_query}' was not found in '{path}'."),
+                    suggestion,
+                });
+            }
+        }
+    } else {
+        let start = start_line_opt.unwrap_or(1);
+        if start == 0 {
+            return Err(AppError::invalid_input(
+                "Field 'start_line' is 1-based and must be >= 1.",
+            ));
+        }
+        let requested_end = end_line_opt.unwrap_or(start + MAX_READ_LINES - 1);
+        if requested_end < start {
+            return Err(AppError::invalid_input(format!(
+                "Field 'end_line' ({requested_end}) must be >= 'start_line' ({start})."
+            )));
+        }
+        let capped_end = requested_end
+            .min(start + MAX_READ_LINES - 1)
+            .min(total_lines.max(1));
+        (None, start.min(total_lines.max(1)), capped_end)
+    };
+
+    let content = search::format_numbered_lines(source, start_line, end_line);
+    Ok((symbol_matched, start_line, end_line, total_lines, content))
+}
+
+struct OptionalGlob {
+    matcher: GlobMatcher,
+    match_basename_only: bool,
+}
+
+fn compile_optional_glob(pattern: Option<&str>) -> AppResult<Option<OptionalGlob>> {
+    let Some(raw) = pattern.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let glob = Glob::new(raw).map_err(|e| AppError::InvalidInput {
+        message: format!("Invalid glob pattern '{raw}': {e}"),
+        suggestion: Some("Use standard glob syntax such as '*.java' or 'src/**/*.rs'.".to_string()),
+    })?;
+    Ok(Some(OptionalGlob {
+        matcher: glob.compile_matcher(),
+        match_basename_only: !raw.contains('/'),
+    }))
+}
+
+fn match_optional_glob(glob: Option<&OptionalGlob>, path: &str) -> bool {
+    let Some(g) = glob else {
+        return true;
+    };
+    if g.matcher.is_match(path) {
+        return true;
+    }
+    if g.match_basename_only {
+        if let Some(base) = path.rsplit('/').next() {
+            return g.matcher.is_match(base);
+        }
+    }
+    false
+}
+
+async fn path_not_found_with_suggestions(
+    state: &AppState,
+    resolved: &crate::git::manager::ResolvedRepo,
+    requested_path: &str,
+) -> AppError {
+    let suggestion = match state.repo_manager.list_tree(resolved, None).await {
+        Ok(entries) => {
+            let paths: Vec<String> = entries.into_iter().map(|e| e.path).collect();
+            let closest = search::suggest_paths(&paths, requested_path, 3);
+            if closest.is_empty() {
+                None
+            } else {
+                Some(format!("Did you mean: {}?", closest.join(", ")))
+            }
+        }
+        Err(_) => None,
+    };
+
+    AppError::PathNotFound {
+        message: format!(
+            "File '{requested_path}' was not found at commit '{}'.",
+            resolved.resolved_commit
+        ),
+        suggestion,
+    }
+}

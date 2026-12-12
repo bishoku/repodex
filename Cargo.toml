@@ -1,0 +1,42 @@
+[package]
+name = "repodex"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "Stateless Git & Tree-sitter code intelligence REST API for AI coding agents"
+license = "MIT"
+repository = "https://github.com/example/repodex"
+readme = "README.md"
+keywords = ["git", "tree-sitter", "code-intelligence", "openapi", "ai-agents"]
+categories = ["development-tools", "web-programming::http-server"]
+
+[dependencies]
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+dashmap = "6"
+globset = "0.4"
+moka = { version = "0.12", features = ["sync"] }
+rayon = "1"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+strsim = "0.11"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["trace", "cors", "timeout", "compression-gzip"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tree-sitter = "0.24"
+tree-sitter-go = "0.23"
+tree-sitter-java = "0.23"
+tree-sitter-javascript = "0.23"
+tree-sitter-python = "0.23"
+tree-sitter-rust = "0.23"
+tree-sitter-typescript = "0.23"
+utoipa = { version = "5", features = ["axum_extras", "chrono"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
