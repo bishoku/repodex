@@ -20,41 +20,112 @@ pub fn flatten_symbols(symbols: &[SymbolNode]) -> Vec<&SymbolNode> {
     flat
 }
 
-/// Find a symbol in a file by exact qualified name, simple name, or suffix match.
-pub fn find_symbol_in_file<'a>(symbols: &'a [SymbolNode], query: &str) -> Option<&'a SymbolNode> {
-    let flat = flatten_symbols(symbols);
-    let q = query.trim();
-    let q_lower = q.to_ascii_lowercase();
+/// Split Java parameter selectors once per query. Parameter names and
+/// annotations are deliberately absent from the declaration's lookup key.
+pub(crate) struct SymbolQuery<'a> {
+    original: &'a str,
+    name: &'a str,
+    parameters: Option<String>,
+}
 
-    // 1. Exact qualified name (case-sensitive)
-    if let Some(s) = flat.iter().find(|s| s.qualified_name == q) {
-        return Some(*s);
-    }
-    // 2. Exact simple name (case-sensitive)
-    if let Some(s) = flat.iter().find(|s| s.name == q) {
-        return Some(*s);
-    }
-    // 3. Exact qualified name (case-insensitive)
-    if let Some(s) = flat
-        .iter()
-        .find(|s| s.qualified_name.to_ascii_lowercase() == q_lower)
-    {
-        return Some(*s);
-    }
-    // 4. Exact simple name (case-insensitive)
-    if let Some(s) = flat.iter().find(|s| s.name.to_ascii_lowercase() == q_lower) {
-        return Some(*s);
-    }
-    // 5. Qualified suffix match (e.g. "OrderService.createOrder" matching "com.OrderService.createOrder")
-    let suffix = format!(".{q_lower}");
-    if let Some(s) = flat
-        .iter()
-        .find(|s| s.qualified_name.to_ascii_lowercase().ends_with(&suffix))
-    {
-        return Some(*s);
+impl<'a> SymbolQuery<'a> {
+    pub fn new(query: &'a str) -> Self {
+        let q = query.trim();
+        match q.find('(') {
+            Some(i) if q.ends_with(')') => Self {
+                original: q,
+                name: q[..i].trim(),
+                parameters: Some(q[i..].split_whitespace().collect()),
+            },
+            _ => Self {
+                original: q,
+                name: q,
+                parameters: None,
+            },
+        }
     }
 
-    None
+    pub fn in_file(&self, index: &ParsedFileIndex) -> &str {
+        if index.java.is_none() {
+            return self.original;
+        }
+        index
+            .java
+            .as_ref()
+            .and_then(|facts| facts.package.as_deref())
+            .and_then(|pkg| self.name.strip_prefix(pkg)?.strip_prefix('.'))
+            .unwrap_or(self.name)
+    }
+
+    pub fn accepts(&self, index: &ParsedFileIndex, sym: &SymbolNode) -> bool {
+        index.java.is_none()
+            || self
+                .parameters
+                .as_ref()
+                .is_none_or(|p| sym.java_method.as_ref().is_some_and(|m| m.parameters == *p))
+    }
+}
+
+/// Preserve the previous name precedence. A tie involving Java methods
+/// needs an explicit owner or parameter list rather than source-order selection.
+pub(crate) fn resolve_symbol<'a>(
+    index: &'a ParsedFileIndex,
+    query: &str,
+) -> crate::error::AppResult<Option<&'a SymbolNode>> {
+    let selector = SymbolQuery::new(query);
+    let q = selector.in_file(index);
+    let mut best = u8::MAX;
+    let mut hits = Vec::new();
+    for sym in flatten_symbols(&index.symbols) {
+        if !selector.accepts(index, sym) {
+            continue;
+        }
+        let qualified = &sym.qualified_name;
+        let rank = if qualified == q {
+            0
+        } else if sym.name == q {
+            1
+        } else if qualified.eq_ignore_ascii_case(q) {
+            2
+        } else if sym.name.eq_ignore_ascii_case(q) {
+            3
+        } else if qualified.len() > q.len()
+            && qualified.as_bytes()[qualified.len() - q.len() - 1] == b'.'
+            && qualified.as_bytes()[qualified.len() - q.len()..].eq_ignore_ascii_case(q.as_bytes())
+        {
+            4
+        } else {
+            continue;
+        };
+        if rank < best {
+            hits.clear();
+            best = rank;
+        }
+        if rank == best {
+            hits.push(sym);
+        }
+    }
+    if hits.len() > 1 && hits.iter().any(|s| s.java_method.is_some()) {
+        let options = hits
+            .iter()
+            .take(8)
+            .map(|s| {
+                let params = s.java_method.as_ref().map_or("", |m| m.parameters.as_str());
+                format!(
+                    "{}{} [{}-{}]",
+                    s.qualified_name, params, s.start_line, s.end_line
+                )
+            })
+            .collect::<Vec<_>>();
+        return Err(crate::error::AppError::InvalidInput {
+            message: format!("Multiple definitions match '{query}'."),
+            suggestion: Some(format!(
+                "Specify a signature or line range. Candidates include {}",
+                options.join(", ")
+            )),
+        });
+    }
+    Ok(hits.first().copied())
 }
 
 /// Suggest up to `max_suggestions` closest symbol names using Levenshtein distance & substring similarity.
@@ -76,7 +147,7 @@ pub fn suggest_symbols(symbols: &[SymbolNode], query: &str, max_suggestions: usi
             } else {
                 2
             };
-            (dist + bonus, s.qualified_name.clone())
+            (dist + bonus, s.lookup_name())
         })
         .collect();
 
@@ -182,22 +253,22 @@ pub fn find_enclosing_symbol(symbols: &[SymbolNode], line_1based: usize) -> Opti
 }
 
 fn enclosing_in_flat(symbols: &[&SymbolNode], line_1based: usize) -> Option<String> {
-    let mut best: Option<(usize, &str)> = None;
+    let mut best: Option<(usize, &SymbolNode)> = None;
     for sym in symbols {
         if sym.start_line <= line_1based && line_1based <= sym.end_line {
             let span = sym.end_line.saturating_sub(sym.start_line);
             match best {
                 Some((best_span, _)) if span <= best_span => {
-                    best = Some((span, sym.qualified_name.as_str()));
+                    best = Some((span, sym));
                 }
                 None => {
-                    best = Some((span, sym.qualified_name.as_str()));
+                    best = Some((span, sym));
                 }
                 _ => {}
             }
         }
     }
-    best.map(|(_, name)| name.to_string())
+    best.map(|(_, sym)| sym.lookup_name())
 }
 
 /// Format 1-based inclusive line range `[start_line..=end_line]` with aligned line numbers.
@@ -474,7 +545,7 @@ fn collect_overlapping(
         if !child_matches.is_empty() {
             out.extend(child_matches);
         } else if sym.end_line >= start_line && sym.start_line <= end_line {
-            out.push(sym.qualified_name.clone());
+            out.push(sym.lookup_name());
         }
     }
 }

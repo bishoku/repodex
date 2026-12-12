@@ -623,6 +623,7 @@ pub async fn exec_search_symbols(
 
     let mut all_matches: Vec<(search::Relevance, SymbolMatch)> =
         tokio::task::spawn_blocking(move || {
+            let selector = search::SymbolQuery::new(&query);
             candidate_entries
                 .par_iter()
                 .flat_map_iter(|item| {
@@ -630,11 +631,13 @@ pub async fn exec_search_symbols(
                     let Some(index) = item.index(&cache, &fetched_blobs) else {
                         return Vec::new();
                     };
+                    let name = selector.in_file(&index);
                     search::flatten_symbols(&index.symbols)
                         .into_iter()
+                        .filter(|sym| selector.accepts(&index, sym))
                         .filter_map(|sym| {
                             let rank =
-                                search::symbol_rank(sym, &query, match_mode, kinds.as_deref())?;
+                                search::symbol_rank(sym, name, match_mode, kinds.as_deref())?;
                             Some((
                                 rank,
                                 SymbolMatch {
@@ -1167,9 +1170,9 @@ pub async fn exec_code_history(
                 })?
             };
 
-            match search::find_symbol_in_file(&index.symbols, sym_query) {
+            match search::resolve_symbol(&index, sym_query)? {
                 Some(sym) => {
-                    symbol_matched = Some(sym.qualified_name.clone());
+                    symbol_matched = Some(sym.lookup_name());
                     line_range = Some((sym.start_line.max(1), sym.end_line.max(sym.start_line)));
                 }
                 None => {
@@ -1415,11 +1418,11 @@ async fn resolve_read_slice(
             })?
         };
 
-        match search::find_symbol_in_file(&index.symbols, sym_query) {
+        match search::resolve_symbol(&index, sym_query)? {
             Some(sym) => {
                 let start = sym.start_line.max(1);
                 let end = sym.end_line.min(start + MAX_READ_LINES - 1).max(start);
-                (Some(sym.qualified_name.clone()), start, end)
+                (Some(sym.lookup_name()), start, end)
             }
             None => {
                 let suggestions = search::suggest_symbols(&index.symbols, sym_query, 3);
