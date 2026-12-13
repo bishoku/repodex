@@ -84,6 +84,9 @@ def run(binary, root, sha):
                                                end_line=i*2000+10) for i in range(20)])),
             ]:
                 timings[path] = statistics.median(request(path, **args) for _ in range(9))
+            # Resident memory after the workload, excluding exited Git children.
+            timings["resident_kib"] = int(subprocess.check_output(
+                ["ps", "-o", "rss=", "-p", str(proc.pid)]))
             return timings
         finally:
             proc.terminate()

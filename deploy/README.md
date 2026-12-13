@@ -27,3 +27,9 @@ oc apply -f deploy/service.yaml
 # 4. (Optional, OpenShift only) Expose externally via TLS Route
 oc apply -f deploy/route.yaml
 ```
+
+## Gateway registration and upgrades
+
+The manifest pins the v1.0.0 multi-architecture image. After rollout check `/healthz`, configure the gateway upstream with the service URL ending in `/mcp` and provide the configured Bearer token. Refresh discovery and check that all 15 tools are visible. Review the write policy separately. The comment tool is listed even when writes are disabled.
+
+For REST imports fetch `/openapi.json` with the same authorization. Use OpenAPI 3.1 schema semantics for annotations next to local references. Each replica needs a separate writable cache directory. The in-process locks do not coordinate shared volumes.

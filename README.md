@@ -13,12 +13,13 @@ Optimized for **Bitbucket Data Center**, while compatible with GitHub, GitLab, a
 ```mermaid
 flowchart LR
     Agent["AI Coding Agent / MCP Gateway"]
-    API["repodex REST API (Axum + OpenAPI 3.1)"]
+    API["repodex REST + MCP (Axum + rmcp)"]
     Pool["Bare Repo LRU Disk Pool\n(Zero Working-Tree Checkouts\nSingleflight Fetch + Idle Eviction)"]
-    Cache["Tree-sitter AST Engine\n+ Moka RAM Cache (blob_sha -> Symbols)"]
+    Cache["Tree-sitter AST Engine\n+ Moka RAM Cache (blob_sha + language -> Symbols)"]
     Git["Upstream Git Server\n(Bitbucket DC / GitHub / GitLab)"]
 
-    Agent -- "Stateless JSON POST /v1/code/*\nGET /openapi.json" --> API
+    Agent -- "POST /mcp or REST /v1/*" --> API
+    Pool --> Trees["Tree metadata by repository + commit SHA"]
     API --> Pool
     API --> Cache
     Pool -- "git clone --bare --filter=blob:limit\ngit fetch (TTL + singleflight)" --> Git
@@ -27,12 +28,53 @@ flowchart LR
 
 ### Core Properties
 - **Zero working-tree checkouts:** Stores repositories strictly as bare repos (`{project}/{repo}.git`). Concurrent reads across `main`, feature branches, commit SHAs, and PR refs (`pr:123`) never conflict.
-- **Transparent lazy clone & singleflight sync:** No `initialize` endpoint. Concurrent requests for the same repo/ref coalesce into a single upstream `git clone`/`git fetch`, gated by `SYNC_TTL_SECONDS`. 40-char commit SHAs already present locally skip upstream fetches completely.
+- **Transparent lazy clone & singleflight sync:** No `initialize` endpoint. Concurrent requests for the same repo/ref coalesce into a single upstream `git clone`/`git fetch`, gated by `SYNC_TTL_SECONDS`. Locally available commit SHAs skip ref refreshes. Partial clones may still need blob downloads.
 - **Disk budget & idle LRU eviction:** Enforces `MAX_DISK_BUDGET_BYTES`. Evicts oldest bare repos idle for at least `IDLE_EVICTION_SECONDS` (default 30 min); returns `503 Service Unavailable` with `Retry-After` if all cached repos are actively leased.
 - **`blob_sha`-keyed Tree-sitter cache & `git grep` + Rayon acceleration:** Parses Java, Go, Rust, TypeScript/TSX, JavaScript, and Python in parallel across CPU cores (with seamless plain-text fallback for `.yaml`, `.md`, `.sql`, etc.), pre-filters `/v1/code/usages` natively via `git grep` over packfiles, caches compact `SymbolNode` hierarchies by Git `blob_sha`, and drops raw AST trees immediately.
 - **OpenAPI 3.1 + Native Stateless MCP (`2026-07-28` via `rmcp`):** Live acyclic OpenAPI 3.1 spec at `/openapi.json`, interactive Scalar docs at `/docs`, and a built-in **stateless Streamable HTTP MCP endpoint** at `POST /mcp` exposing all 15 tools (9 code intelligence + 6 Bitbucket DC SCM/PR workflow tools) directly to MCP clients.
 
 ---
+
+## Choosing tools
+
+| Task | Start with | Follow up |
+|---|---|---|
+| Explore a repository | `get_directory_tree` with a narrow prefix | `search_symbols` with exact for known names, substring for discovery |
+| Inspect an implementation | `get_file_outline` | `read_code_batch` for up to 20 reads at one SHA or `read_code_segment` for one |
+| Check impact | `find_file_dependents` with a path | `find_code_usages` with call_sites_only, then verify in source |
+| Find text, configuration or comments | `find_code_usages` with all and a literal query | Narrow with path_glob |
+| Check rationale | `get_code_history` | Supply path when specifying a symbol |
+
+Pin `resolved_commit` for follow-up reads. When `truncated` is true, narrow the scope before drawing conclusions. Check each batch item's `ok`. For more than 400 lines continue by range, omitting `symbol_name`.
+
+### Bitbucket PR review
+
+1. Discover the repository with `list_projects`, `list_repositories` and `list_branches` as needed. Find the PR with `list_pull_requests`.
+2. Read `get_pull_request` with comments. At the comment limit earlier discussions may be missing.
+3. Call `get_code_diff` with `head_ref="pr:42"` and omit `base_ref`. Start large reviews with `include_patch=false`. Compare `from_commit` with `head_commit` and refresh metadata on mismatch. The diff base is the merge base, which can differ from `to_commit`.
+4. Read additions on `head_commit` and removals on `base_commit` using `old_path` for renames. Inspect candidate callers, cite exact lines and disclose incomplete coverage.
+5. Recheck the PR head and existing feedback before using `add_pull_request_comment`. Only post on explicit request with write tools enabled.
+
+### Analysis coverage
+
+| Language | Structural analysis | Import matching with a target path |
+|---|---|---|
+| Java | Types, records, annotations, members and overloads | Package-qualified types, static imports and wildcard candidates |
+| Go | Types, interfaces, methods, functions and declarations | Package directory suffixes, including grouped and aliased imports |
+| TypeScript, TSX, JavaScript, JSX | Classes, functions, bindings and exports | Relative imports, re-exports, index files and static require |
+| Python | Classes, methods and functions | Dotted and relative imports, including package initializers |
+| Rust | Modules, types, traits, functions and variants | Identifier-boundary matching on use statements |
+| Other text | Line reads and literal or regex search | No AST call-site classification |
+
+Import matches are candidates. Explicit query tokens can broaden path results. Wildcards may be unused, implicit Java references can be absent, and Go modules with the same directory suffix may overlap. Project aliases, dynamic loading, transitive re-exports and runtime dispatch require manual verification. Size limits also restrict coverage.
+
+### Freshness and diagnostics
+
+Moving refs refresh on demand after `SYNC_TTL_SECONDS` (60 seconds by default). There is no background poll. Full tree listings share a process-local cache keyed by repository and resolved SHA, weighted to approximately 32 MiB with ten minutes of idle expiry. A new commit gets a separate entry. Targeted reads can bypass the cache. Parsed indexes are shared by blob and grammar.
+
+Set `RUST_LOG=repodex=debug` and `LOG_FORMAT=json` for phase timings in microseconds, tree hits, scan cache counts and result limits. These events omit request arguments and source text. The HTTP timeout is 120 seconds. Cancellation requests termination of direct Git children. CPU work already running on blocking workers can finish after a timeout. Large diffs still buffer Git output even in compact mode.
+
+See [OpenShift and Kubernetes deployment](deploy/README.md) and [benchmark methodology](BENCHMARKS.md).
 
 ## Quickstart
 
@@ -42,7 +84,7 @@ docker run --rm -p 8080:8080 \
   -e GIT_BASE_URL="https://git.example.com" \
   -e GIT_AUTH_TOKEN="your-pat-token" \
   -v repodex_data:/data \
-  repodex:latest
+  docker.io/bishoku/repodex:v1.0.0
 ```
 
 ### Docker Compose
@@ -71,7 +113,7 @@ curl http://localhost:8080/openapi.json
 
 `repodex` defaults to Bitbucket Data Center's URL layout (`{base_url}/scm/{project}/{repo}.git`):
 
-1. **Personal Access Token (PAT):** Create a read-only HTTP access token in Bitbucket DC and pass it via `GIT_AUTH_TOKEN` with `GIT_AUTH_SCHEME=bearer` (default). `repodex` injects the token ephemerally via `git -c http.extraHeader=...` and never writes it to `.git/config` or logs.
+1. **Personal Access Token (PAT):** Create a read-only HTTP access token in Bitbucket DC and pass it via `GIT_AUTH_TOKEN` with `GIT_AUTH_SCHEME=bearer` (default). For HTTP token authentication use Git 2.31+ with [--config-env](https://git-scm.com/docs/git/2.31.0). The Git subprocess receives the header through its environment. Keep credentials out of remote URLs.
 2. **Pull Request Shorthand (`pr:<id>`):** Pass `"git_ref": "pr:123"` in any `/v1/code/*` request; `repodex` automatically fetches and resolves `refs/pull-requests/123/from` to its exact 40-char `resolved_commit`.
 3. **Partial Clone Blob Filtering:** Clones and fetches use `--filter=blob:limit=$MAX_FILE_BYTES --no-tags`, avoiding downloading large binary assets while keeping source files fast and local.
 4. **GitHub / GitLab Usage:** Override `GIT_URL_TEMPLATE`:
