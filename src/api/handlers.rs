@@ -296,7 +296,7 @@ pub async fn exec_read_code_segment(state: &AppState, req: ReadRequest) -> AppRe
         &state.symbol_cache,
         &meta.blob_sha,
         &path,
-        &source,
+        &search::IndexedSource::new(source.into()),
         req.symbol_name.as_deref(),
         req.start_line,
         req.end_line,
@@ -397,6 +397,7 @@ pub async fn exec_read_code_batch(
         .read_blobs_batch(&resolved, &sha_list)
         .await?;
 
+    let mut indexed = HashMap::new();
     let mut results = Vec::with_capacity(req.items.len());
     for item in req.items {
         let clean_path = match validate_repo_path(&item.path) {
@@ -484,12 +485,14 @@ pub async fn exec_read_code_batch(
             continue;
         };
 
-        let source = String::from_utf8_lossy(raw_bytes);
+        let source = indexed
+            .entry(meta.blob_sha.as_str())
+            .or_insert_with(|| search::IndexedSource::new(String::from_utf8_lossy(raw_bytes)));
         match resolve_read_slice(
             &state.symbol_cache,
             &meta.blob_sha,
             &clean_path,
-            &source,
+            source,
             item.symbol_name.as_deref(),
             item.start_line,
             item.end_line,
@@ -608,15 +611,16 @@ pub async fn exec_search_symbols(
         .await?;
 
     let max_bytes = state.config.max_file_bytes as u64;
-    let entries = state.repo_manager.list_tree(&resolved, None).await?;
+    let entries = state.repo_manager.full_tree(&resolved).await?;
 
     let candidate_entries: Vec<_> = entries
-        .into_iter()
+        .iter()
         .filter(|e| {
             SupportedLanguage::from_path(&e.path).is_ast_supported()
                 && e.size_bytes.map(|s| s <= max_bytes).unwrap_or(true)
                 && match_optional_glob(glob_matcher.as_ref(), &e.path)
         })
+        .cloned()
         .collect();
 
     let (candidate_entries, missing_shas) =
@@ -630,60 +634,60 @@ pub async fn exec_search_symbols(
     let kinds = req.kinds.clone();
     let match_mode = req.match_mode;
 
-    let mut all_matches: Vec<(search::Relevance, SymbolMatch)> =
-        tokio::task::spawn_blocking(move || {
-            let selector = search::SymbolQuery::new(&query);
-            candidate_entries
-                .par_iter()
-                .flat_map_iter(|item| {
-                    let entry = &item.file;
-                    let Some(index) = item.index(&cache, &fetched_blobs) else {
-                        return Vec::new();
-                    };
-                    let name = selector.in_file(&index);
-                    search::flatten_symbols(&index.symbols)
-                        .into_iter()
-                        .filter(|sym| selector.accepts(&index, sym))
-                        .filter_map(|sym| {
-                            let rank =
-                                search::symbol_rank(sym, name, match_mode, kinds.as_deref())?;
-                            Some((
-                                rank,
-                                SymbolMatch {
-                                    path: entry.path.clone(),
-                                    name: sym.name.clone(),
-                                    qualified_name: sym.qualified_name.clone(),
-                                    kind: sym.kind,
-                                    signature: sym.signature.clone(),
-                                    start_line: sym.start_line,
-                                    end_line: sym.end_line,
-                                },
-                            ))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect()
-        })
-        .await
-        .map_err(|e| AppError::Internal {
-            message: format!("Symbol search task failed: {e}"),
-        })?;
-
-    all_matches.sort_by(|(left, a), (right, b)| {
-        left.cmp(right)
-            .then_with(|| a.path.cmp(&b.path))
-            .then_with(|| a.start_line.cmp(&b.start_line))
-    });
-
-    let total_matches = all_matches.len();
-    let truncated = total_matches > limit;
-    all_matches.truncate(limit);
-
+    let (total_matches, matches) = tokio::task::spawn_blocking(move || {
+        let selector = search::SymbolQuery::new(&query);
+        let indexed: Vec<_> = candidate_entries
+            .par_iter()
+            .filter_map(|item| Some((item.file.path.as_str(), item.index(&cache, &fetched_blobs)?)))
+            .collect();
+        // Borrow from retained indexes. Break same-line ties in AST order,
+        // matching the previous stable sort even across parallel workers.
+        let mut hits: Vec<_> = indexed
+            .par_iter()
+            .flat_map_iter(|(path, index)| {
+                let name = selector.in_file(index);
+                search::flatten_symbols(&index.symbols)
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(ordinal, sym)| {
+                        if !selector.accepts(index, sym) {
+                            return None;
+                        }
+                        let rank = search::symbol_rank(sym, name, match_mode, kinds.as_deref())?;
+                        Some(((rank, *path, sym.start_line, ordinal), sym))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let total = hits.len();
+        if total > limit {
+            hits.select_nth_unstable_by_key(limit, |hit| hit.0);
+            hits.truncate(limit);
+        }
+        hits.sort_unstable_by_key(|hit| hit.0);
+        let matches = hits
+            .into_iter()
+            .map(|((_, path, _, _), sym)| SymbolMatch {
+                path: path.to_owned(),
+                name: sym.name.clone(),
+                qualified_name: sym.qualified_name.clone(),
+                kind: sym.kind,
+                signature: sym.signature.clone(),
+                start_line: sym.start_line,
+                end_line: sym.end_line,
+            })
+            .collect();
+        (total, matches)
+    })
+    .await
+    .map_err(|e| AppError::Internal {
+        message: format!("Symbol search task failed: {e}"),
+    })?;
     Ok(SymbolSearchResponse {
         resolved_commit: resolved.resolved_commit,
         total_matches,
-        truncated,
-        matches: all_matches.into_iter().map(|(_, m)| m).collect(),
+        truncated: total_matches > limit,
+        matches,
     })
 }
 
@@ -763,11 +767,21 @@ pub async fn exec_find_code_usages(
     }
 
     let max_bytes = state.config.max_file_bytes as u64;
-    let entries = state.repo_manager.list_tree(&resolved, None).await?;
+    let entries = state
+        .repo_manager
+        .usage_tree(&resolved, grep_candidates.as_ref())
+        .await?;
 
     let candidate_entries: Vec<_> = entries
-        .into_iter()
+        .iter()
         .filter(|e| {
+            if matches!(
+                req.scope_filter,
+                crate::models::UsageScopeFilter::CallSitesOnly
+            ) && !SupportedLanguage::from_path(&e.path).is_ast_supported()
+            {
+                return false;
+            }
             if let Some(ref matched) = grep_candidates {
                 if !matched.contains(&e.path) {
                     return false;
@@ -776,6 +790,7 @@ pub async fn exec_find_code_usages(
             e.size_bytes.map(|s| s <= max_bytes).unwrap_or(true)
                 && match_optional_glob(glob_matcher.as_ref(), &e.path)
         })
+        .cloned()
         .collect();
 
     let unique_shas: Vec<String> = candidate_entries
@@ -932,7 +947,7 @@ pub async fn exec_code_diff(state: &AppState, req: DiffRequest) -> AppResult<Dif
 
     let raw_files = state
         .repo_manager
-        .diff_commits(&resolved, context_lines)
+        .diff_commits(&resolved, context_lines, req.include_patch)
         .await?;
 
     let mut filtered: Vec<_> = raw_files
@@ -1325,10 +1340,10 @@ pub async fn exec_find_file_dependents(
     }
 
     let max_bytes = state.config.max_file_bytes as u64;
-    let entries = state.repo_manager.list_tree(&resolved, None).await?;
+    let entries = state.repo_manager.full_tree(&resolved).await?;
 
     let candidate_entries: Vec<_> = entries
-        .into_iter()
+        .iter()
         .filter(|e| {
             if target_path.as_deref() == Some(e.path.as_str()) {
                 return false;
@@ -1337,6 +1352,7 @@ pub async fn exec_find_file_dependents(
                 && e.size_bytes.map(|s| s <= max_bytes).unwrap_or(true)
                 && match_optional_glob(glob_matcher.as_ref(), &e.path)
         })
+        .cloned()
         .collect();
 
     let (candidate_entries, missing_shas) =
@@ -1404,12 +1420,13 @@ async fn resolve_read_slice(
     symbol_cache: &Arc<crate::analysis::SymbolCache>,
     blob_sha: &str,
     path: &str,
-    source: &str,
+    file: &search::IndexedSource<'_>,
     symbol_name: Option<&str>,
     start_line_opt: Option<usize>,
     end_line_opt: Option<usize>,
 ) -> AppResult<(Option<String>, usize, usize, usize, String)> {
-    let total_lines = crate::analysis::outline::count_lines(source);
+    let total_lines = file.len();
+    let source = file.source.as_ref();
 
     let (symbol_matched, start_line, end_line) = if let Some(sym_query) = symbol_name {
         let sym_query = sym_query.trim();
@@ -1438,7 +1455,10 @@ async fn resolve_read_slice(
         match search::resolve_symbol(&index, sym_query)? {
             Some(sym) => {
                 let start = sym.start_line.max(1);
-                let end = sym.end_line.min(start + MAX_READ_LINES - 1).max(start);
+                let end = sym
+                    .end_line
+                    .min(start.saturating_add(MAX_READ_LINES - 1))
+                    .max(start);
                 (Some(sym.lookup_name()), start, end)
             }
             None => {
@@ -1464,19 +1484,19 @@ async fn resolve_read_slice(
                 "Field 'start_line' is 1-based and must be >= 1.",
             ));
         }
-        let requested_end = end_line_opt.unwrap_or(start + MAX_READ_LINES - 1);
+        let requested_end = end_line_opt.unwrap_or(start.saturating_add(MAX_READ_LINES - 1));
         if requested_end < start {
             return Err(AppError::invalid_input(format!(
                 "Field 'end_line' ({requested_end}) must be >= 'start_line' ({start})."
             )));
         }
         let capped_end = requested_end
-            .min(start + MAX_READ_LINES - 1)
+            .min(start.saturating_add(MAX_READ_LINES - 1))
             .min(total_lines.max(1));
         (None, start.min(total_lines.max(1)), capped_end)
     };
 
-    let content = search::format_numbered_lines(source, start_line, end_line);
+    let content = file.render(start_line, end_line);
     Ok((symbol_matched, start_line, end_line, total_lines, content))
 }
 

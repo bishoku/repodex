@@ -273,22 +273,51 @@ fn enclosing_in_flat(symbols: &[&SymbolNode], line_1based: usize) -> Option<Stri
 
 /// Format 1-based inclusive line range `[start_line..=end_line]` with aligned line numbers.
 pub fn format_numbered_lines(source: &str, start_line: usize, end_line: usize) -> String {
-    let lines: Vec<&str> = source.lines().collect();
-    if lines.is_empty() || start_line == 0 || start_line > lines.len() {
-        return String::new();
-    }
-    let clamped_end = end_line.min(lines.len()).max(start_line);
-    let width = clamped_end.to_string().len().max(2);
+    IndexedSource::new(source.into()).render(start_line, end_line)
+}
 
-    let mut out = String::new();
-    for line_no in start_line..=clamped_end {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        let text = lines[line_no - 1];
-        out.push_str(&format!("{line_no:>width$} | {text}"));
+/// Request-local offsets, shared by every read of a blob in the same batch.
+pub(crate) struct IndexedSource<'a> {
+    pub source: std::borrow::Cow<'a, str>,
+    starts: Vec<usize>,
+}
+
+impl<'a> IndexedSource<'a> {
+    pub fn new(source: std::borrow::Cow<'a, str>) -> Self {
+        let starts = if source.is_empty() {
+            Vec::new()
+        } else {
+            compute_line_starts(&source)
+        };
+        Self { source, starts }
     }
-    out
+
+    pub fn len(&self) -> usize {
+        self.starts.len()
+    }
+
+    pub fn render(&self, start: usize, end: usize) -> String {
+        if start == 0 || start > self.len() {
+            return String::new();
+        }
+        let end = end.min(self.len()).max(start);
+        numbered_range(&self.source, &self.starts, start, end)
+    }
+}
+
+fn numbered_range(source: &str, starts: &[usize], start: usize, end: usize) -> String {
+    use std::fmt::Write;
+    let width = end.to_string().len().max(2);
+    let mut snippet = String::new();
+    for n in start..=end {
+        if n > start {
+            snippet.push('\n');
+        }
+        let stop = starts.get(n).copied().unwrap_or(source.len());
+        let text = source[starts[n - 1]..stop].lines().next().unwrap_or("");
+        write!(snippet, "{n:>width$} | {text}").unwrap();
+    }
+    snippet
 }
 
 /// Count distinct matching lines, retaining only the first page per file.
@@ -315,20 +344,7 @@ impl UsageLines {
             .map(|&line| {
                 let start = line.saturating_sub(context).max(1);
                 let end = (line + context).min(self.starts.len());
-                let width = end.to_string().len().max(2);
-                let mut snippet = String::new();
-                for n in start..=end {
-                    use std::fmt::Write;
-                    if n > start {
-                        snippet.push('\n');
-                    }
-                    let stop = self.starts.get(n).copied().unwrap_or(source.len());
-                    let text = source[self.starts[n - 1]..stop]
-                        .lines()
-                        .next()
-                        .unwrap_or("");
-                    write!(snippet, "{n:>width$} | {text}").unwrap();
-                }
+                let snippet = numbered_range(source, &self.starts, start, end);
                 UsageMatch {
                     path: path.to_owned(),
                     line,
@@ -707,4 +723,13 @@ mod tests {
             " 4 | run(charge()); charge()"
         );
     }
+}
+
+#[test]
+fn indexed_source_keeps_line_boundaries() {
+    let file = IndexedSource::new("α\r\n\nabc\n".into());
+    assert_eq!(file.len(), 3);
+    assert_eq!(file.render(1, 9), " 1 | α\n 2 | \n 3 | abc");
+    assert_eq!(file.render(3, 3), " 3 | abc");
+    assert_eq!(IndexedSource::new("".into()).len(), 0);
 }

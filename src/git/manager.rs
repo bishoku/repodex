@@ -5,6 +5,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
+use moka::sync::Cache;
 use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock};
 use tracing::{info, warn};
 
@@ -77,6 +78,10 @@ impl ResolvedRepo {
     }
 }
 
+type TreeKey = (PathBuf, String);
+type Tree = Arc<[TreeEntry]>;
+const TREE_BYTES: u64 = 32 * 1024 * 1024;
+
 /// Manages the bare-repository disk pool, lazy cloning, singleflight fetches, and LRU eviction.
 pub struct RepoManager {
     config: Arc<Config>,
@@ -87,6 +92,8 @@ pub struct RepoManager {
     fetch_locks: DashMap<RepoKey, Arc<Mutex<()>>>,
     /// Serializes disk-budget checks and LRU evictions when introducing a new repository.
     budget_lock: Mutex<()>,
+    trees: Cache<TreeKey, Tree>,
+    tree_locks: Cache<TreeKey, Arc<Mutex<()>>>,
 }
 
 impl RepoManager {
@@ -105,6 +112,19 @@ impl RepoManager {
             repo_rw_locks: DashMap::new(),
             fetch_locks: DashMap::new(),
             budget_lock: Mutex::new(()),
+            trees: Cache::builder()
+                .max_capacity(TREE_BYTES)
+                .time_to_idle(Duration::from_secs(600))
+                .weigher(|key: &TreeKey, tree: &Tree| {
+                    let bytes = tree.iter().fold(256 + key.0.as_os_str().len(), |n, e| {
+                        n + std::mem::size_of::<TreeEntry>()
+                            + e.path.capacity()
+                            + e.blob_sha.capacity()
+                    });
+                    bytes.min(u32::MAX as usize) as u32
+                })
+                .build(),
+            tree_locks: Cache::new(1024),
         };
         manager.scan_existing_repos();
         Ok(manager)
@@ -563,12 +583,71 @@ impl RepoManager {
         }
     }
 
+    // Only full listings enter the cache. Always resolve and hold the repo
+    // read guard first, even for hits. Branch names never enter the key.
+    fn tree_key(repo: &ResolvedRepo) -> TreeKey {
+        (repo.repo_path.clone(), repo.resolved_commit.clone())
+    }
+
+    pub(crate) async fn full_tree(&self, repo: &ResolvedRepo) -> AppResult<Tree> {
+        let key = Self::tree_key(repo);
+        if let Some(tree) = self.trees.get(&key) {
+            tracing::debug!(cache_hit = true, files = tree.len(), "git tree");
+            return Ok(tree);
+        }
+        let lock = self.tree_locks.get_with(key.clone(), Default::default);
+        let _guard = lock.lock().await;
+        if let Some(tree) = self.trees.get(&key) {
+            return Ok(tree);
+        }
+        let started = Instant::now();
+        let tree: Tree = ops::list_tree_blobs(&repo.repo_path, &repo.resolved_commit, None)
+            .await?
+            .into();
+        tracing::debug!(
+            cache_hit = false,
+            files = tree.len(),
+            elapsed_us = started.elapsed().as_micros() as u64,
+            "git tree"
+        );
+        self.trees.insert(key, tree.clone());
+        Ok(tree)
+    }
+
+    pub(crate) async fn usage_tree(
+        &self,
+        repo: &ResolvedRepo,
+        paths: Option<&std::collections::HashSet<String>>,
+    ) -> AppResult<Tree> {
+        if let Some(paths) = paths {
+            if paths.is_empty() {
+                return Ok(Arc::from([]));
+            }
+            if let Some(tree) = self.trees.get(&Self::tree_key(repo)) {
+                return Ok(tree);
+            }
+            // Bound both argv size and Git's pathspec matching cost.
+            if paths.len() <= 64 && paths.iter().map(String::len).sum::<usize>() <= 16384 {
+                let wanted: Vec<_> = paths.iter().map(String::as_str).collect();
+                return Ok(
+                    ops::list_tree_paths(&repo.repo_path, &repo.resolved_commit, &wanted)
+                        .await?
+                        .into(),
+                );
+            }
+        }
+        self.full_tree(repo).await
+    }
+
     /// List tree blobs for a resolved repo.
     pub async fn list_tree(
         &self,
         resolved: &ResolvedRepo,
         path_prefix: Option<&str>,
     ) -> AppResult<Vec<TreeEntry>> {
+        if path_prefix.is_none() {
+            return Ok(self.full_tree(resolved).await?.to_vec());
+        }
         ops::list_tree_blobs(&resolved.repo_path, &resolved.resolved_commit, path_prefix).await
     }
 
@@ -786,12 +865,14 @@ impl RepoManager {
         &self,
         resolved: &ResolvedDiffRepos,
         context_lines: usize,
+        include_patch: bool,
     ) -> AppResult<Vec<ops::RawDiffFile>> {
         ops::diff_commits(
             &resolved.repo_path,
             &resolved.base_commit,
             &resolved.head_commit,
             context_lines,
+            include_patch,
         )
         .await
     }
@@ -872,4 +953,58 @@ async fn resolve_first_local(repo_path: &Path, candidates: &[String]) -> Option<
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shared_trees_are_commit_scoped_and_targeted_reads_stay_partial() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("work");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        let mgr = RepoManager::new(Arc::new(Config {
+            data_dir: tmp.path().join("data"),
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut resolved = ResolvedRepo {
+            repo_path: repo.join(".git"),
+            remote_url: String::new(),
+            resolved_commit: String::new(),
+            _read_guard: Arc::new(RwLock::new(())).read_owned().await,
+        };
+        for (n, file) in ["a.rs", "[b].rs"].iter().enumerate() {
+            std::fs::write(repo.join(file), "fn a() {}").unwrap();
+            git(&["add", "."]);
+            git(&["commit", "-qm", "test"]);
+            resolved.resolved_commit = git(&["rev-parse", "HEAD"]);
+            let paths = std::collections::HashSet::from([file.to_string()]);
+            let partial = mgr.usage_tree(&resolved, Some(&paths)).await.unwrap();
+            assert_eq!(partial.len(), 1);
+            assert_eq!(partial[0].path, *file);
+            assert!(mgr.trees.get(&RepoManager::tree_key(&resolved)).is_none());
+            let (a, b) = tokio::join!(mgr.full_tree(&resolved), mgr.full_tree(&resolved));
+            let a = a.unwrap();
+            assert_eq!(a.len(), n + 1);
+            assert!(Arc::ptr_eq(&a, &b.unwrap()));
+        }
+    }
 }

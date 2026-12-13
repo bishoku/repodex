@@ -552,6 +552,7 @@ pub async fn diff_commits(
     base_commit: &str,
     head_commit: &str,
     context_lines: usize,
+    include_patch: bool,
 ) -> AppResult<Vec<RawDiffFile>> {
     let output = Command::new("git")
         .arg("--git-dir")
@@ -578,10 +579,10 @@ pub async fn diff_commits(
     }
 
     let text = String::from_utf8_lossy(&output.stdout);
-    parse_unified_diff(&text)
+    parse_unified_diff(&text, include_patch)
 }
 
-fn parse_unified_diff(output: &str) -> AppResult<Vec<RawDiffFile>> {
+fn parse_unified_diff(output: &str, include_patch: bool) -> AppResult<Vec<RawDiffFile>> {
     use crate::models::DiffFileStatus;
 
     if output.is_empty() {
@@ -659,7 +660,11 @@ fn parse_unified_diff(output: &str) -> AppResult<Vec<RawDiffFile>> {
                     new_start,
                     new_lines,
                     header: line.to_string(),
-                    patch: line.to_string(),
+                    patch: if include_patch {
+                        line.to_string()
+                    } else {
+                        String::new()
+                    },
                 });
             }
             continue;
@@ -683,8 +688,10 @@ fn parse_unified_diff(output: &str) -> AppResult<Vec<RawDiffFile>> {
                 }
                 _ => {} // No newline at end of file
             }
-            hunk.patch.push('\n');
-            hunk.patch.push_str(line);
+            if include_patch {
+                hunk.patch.push('\n');
+                hunk.patch.push_str(line);
+            }
         }
     }
 
@@ -857,9 +864,21 @@ mod tests {
     }
 
     #[test]
+    fn compact_hunks_skip_patch_storage() {
+        let diff = ":100644 100644 abc def M\0a\0\0diff --git a/a b/a\n@@ -1 +1 @@\n-a\n+b\n";
+        let compact = parse_unified_diff(diff, false).unwrap();
+        let full = parse_unified_diff(diff, true).unwrap();
+        let h = &compact[0].hunks[0];
+        assert_eq!(h.patch.capacity(), 0);
+        assert_eq!(h.added, full[0].hunks[0].added);
+        assert_eq!(h.removed, full[0].hunks[0].removed);
+        assert!(full[0].hunks[0].patch.contains("+b"));
+    }
+
+    #[test]
     fn hunk_lines_with_header_like_prefixes_are_changes() {
         let files = parse_unified_diff(
-            ":100644 100644 abc def M\0a\0\0diff --git a/a b/a\n@@ -1,3 +1,3 @@\n context\n---i;\n+++i;\n end\n",
+            ":100644 100644 abc def M\0a\0\0diff --git a/a b/a\n@@ -1,3 +1,3 @@\n context\n---i;\n+++i;\n end\n", true,
         ).unwrap();
         let h = &files[0].hunks[0];
         assert_eq!(h.added, [(2, 2)]);

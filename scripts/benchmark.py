@@ -1,0 +1,101 @@
+"""Compare local release binaries against one ephemeral Git upstream (Python 3.10+)."""
+import json
+import os
+from pathlib import Path
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.request import urlopen, Request
+
+
+def fixture(root):
+    work = root / "work"
+    work.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=work).decode().strip()
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.email", "bench@example.invalid")
+    git("config", "user.name", "Benchmark")
+    for n in range(1500):
+        (work / f"File{n}.java").write_text(
+            f"class File{n} {{\n" +
+            "".join(f" int get{i}() {{ return {n}; }}\n" for i in range(12)) + "}\n"
+        )
+    (work / "large.txt").write_text("first line\n" * 50000)
+    git("add", ".")
+    git("commit", "-qm", "base")
+    (work / "large.txt").write_text("replacement\n" * 50000)
+    git("commit", "-qam", "head")
+    remote = root / "scm" / "BENCH" / "demo.git"
+    remote.parent.mkdir(parents=True)
+    git("clone", "--quiet", "--no-local", "--bare", ".", str(remote))
+    return git("rev-parse", "HEAD")
+
+
+def run(binary, root, sha):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    env = dict(PATH=os.environ["PATH"], HOME=str(root), REPODEX_HOST="127.0.0.1",
+               REPODEX_PORT=str(port), GIT_BASE_URL=str(root), RUST_LOG="error")
+    base = f"http://127.0.0.1:{port}"
+    common = dict(project_key="BENCH", repo_slug="demo", git_ref=sha)
+
+    def request(route, **params):
+        args = {**common, **params}
+        if route == "diff":
+            args.pop("git_ref")
+        req = Request(base + "/v1/code/" + route, json.dumps(args).encode(),
+                      {"Content-Type": "application/json"})
+        start = time.perf_counter()
+        with urlopen(req, timeout=60) as response:
+            result = json.load(response)
+        elapsed = 1000 * (time.perf_counter() - start)
+        assert result.get("resolved_commit", result.get("head_commit")) == sha
+        if route == "symbols":
+            assert result["total_matches"] == 18000
+        if route == "usages":
+            assert result["total_matches"] == 1
+        if route == "read_batch":
+            assert all(item["ok"] for item in result["results"])
+        return elapsed
+
+    with tempfile.TemporaryDirectory(dir=root) as data:
+        proc = subprocess.Popen([binary], env=dict(env, DATA_DIR=data, MAX_FILE_BYTES="1048576"))
+        try:
+            for _ in range(100):
+                try:
+                    with urlopen(base + "/healthz", timeout=2):
+                        break
+                except OSError:
+                    time.sleep(.05)
+            request("outline", path="large.txt")  # exclude initial clone
+            timings = {"cold_symbols": request("symbols", query="get", limit=20)}
+            for path, args in [
+                ("symbols", dict(query="get", limit=20)),
+                ("usages", dict(query="File1478", scope_filter="code_only")),
+                ("diff", dict(head_ref=sha, include_patch=False)),
+                ("read_batch", dict(items=[dict(path="large.txt", start_line=i*2000+1,
+                                               end_line=i*2000+10) for i in range(20)])),
+            ]:
+                timings[path] = statistics.median(request(path, **args) for _ in range(9))
+            return timings
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        sys.exit("Usage: python3 scripts/benchmark.py BINARY [BINARY ...]")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        sha = fixture(root)
+        for iteration in range(5):
+            for binary in sys.argv[1:][::1 if iteration % 2 == 0 else -1]:
+                print(json.dumps({"binary": binary, **run(binary, root, sha)}), flush=True)

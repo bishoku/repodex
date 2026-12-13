@@ -57,11 +57,11 @@ const PLAYBOOK_MARKDOWN: &str = r#"# repodex Agent Playbook
 2. `get_pull_request(project_key, repo_slug, pr_id, include_comments: true)` — read title, description, reviewers, and existing comments so you do not repeat prior feedback.
 3. `get_code_diff(project_key, repo_slug, head_ref: "pr:<id>")` — omit `base_ref`; repodex auto-resolves the target branch via Bitbucket DC and computes an AST-enriched merge-base diff (`affected_symbols`). Use `include_patch: false` first on large PRs.
 4. Check from_commit against head_commit and refresh metadata if they differ. Use base_commit and old_path for removed code. Narrow truncated results and check each batch item.
-5. `read_code_batch(project_key, repo_slug, git_ref: "<head_commit>", items: [...])` — fetch full bodies of modified symbols in one round-trip.
+5. `read_code_batch(project_key, repo_slug, git_ref: "<head_commit>", items: [...])` — read up to 400 lines per item, continuing by line range when needed.
 6. `find_code_usages(query, git_ref: "<head_commit>", scope_filter: "call_sites_only")` — verify all callers of modified methods/functions remain valid.
-6. `find_file_dependents(path, git_ref: "<head_commit>")` — check cross-file import impact.
-7. `get_code_history(path, symbol_name, git_ref: "<head_commit>")` — inspect commit rationale before questioning defensive checks.
-8. `add_pull_request_comment(...)` — post concise general or inline (`path`, `line`, `line_type`) review feedback (requires `ENABLE_WRITE_TOOLS=true`).
+7. `find_file_dependents(path, git_ref: "<head_commit>")` — check cross-file import impact.
+8. `get_code_history(path, symbol_name, git_ref: "<head_commit>")` — inspect commit rationale before questioning defensive checks.
+9. `add_pull_request_comment(...)` — post concise general or inline (`path`, `line`, `line_type`) review feedback (requires `ENABLE_WRITE_TOOLS=true`).
 
 ### 2. Single Commit Inspection
 - Call `get_code_diff(project_key, repo_slug, head_ref: "<40-char-sha>")` without `base_ref` — repodex automatically diffs against `<sha>^`.
