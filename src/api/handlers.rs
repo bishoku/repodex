@@ -8,6 +8,7 @@ use globset::{Glob, GlobMatcher};
 use rayon::prelude::*;
 use regex::Regex;
 
+use crate::analysis::dependencies::{matched_imports, Target};
 use crate::analysis::languages::SupportedLanguage;
 use crate::analysis::{search, ParsedFileIndex, SymbolCache};
 use crate::api::openapi::{document, SCALAR_DOCS_HTML};
@@ -95,6 +96,8 @@ pub async fn get_status(State(state): State<Arc<AppState>>) -> AppResult<Json<St
 // ============================================================================
 
 /// List file paths in a Git repository at a given ref without checking out a working tree.
+///
+/// Scope large repositories with path_prefix and glob. Narrow the scope if truncated.
 #[utoipa::path(
     post,
     path = "/v1/code/tree",
@@ -115,7 +118,9 @@ pub async fn get_directory_tree(
     Ok(Json(exec_directory_tree(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_directory_tree(state: &AppState, req: TreeRequest) -> AppResult<TreeResponse> {
+    let _timer = crate::timing::Timer::start("directory_tree");
     let resolved = state
         .repo_manager
         .ensure_repo_and_resolve(&req.repo_target())
@@ -134,28 +139,26 @@ pub async fn exec_directory_tree(state: &AppState, req: TreeRequest) -> AppResul
     let limit = req.limit.unwrap_or(500).clamp(1, 5000);
     let glob_matcher = compile_optional_glob(req.glob.as_deref())?;
 
-    let raw_entries = state
-        .repo_manager
-        .list_tree(
-            &resolved,
-            if prefix.is_empty() {
-                None
-            } else {
-                Some(prefix)
-            },
-        )
-        .await?;
+    let raw_entries = if prefix.is_empty() {
+        state.repo_manager.full_tree(&resolved).await?
+    } else {
+        state
+            .repo_manager
+            .list_tree(&resolved, Some(prefix))
+            .await?
+            .into()
+    };
 
-    let mut matched_paths: Vec<String> = raw_entries
-        .into_iter()
-        .map(|e| e.path)
+    let mut matched_paths: Vec<&str> = raw_entries
+        .iter()
+        .map(|e| e.path.as_str())
         .filter(|path| {
             let rel = if prefix.is_empty() {
-                path.as_str()
+                *path
             } else {
                 path.strip_prefix(prefix)
                     .and_then(|s| s.strip_prefix('/'))
-                    .unwrap_or(path.as_str())
+                    .unwrap_or(path)
             };
             let depth = rel.split('/').filter(|seg| !seg.is_empty()).count();
             if depth > max_depth {
@@ -174,7 +177,7 @@ pub async fn exec_directory_tree(state: &AppState, req: TreeRequest) -> AppResul
         resolved_commit: resolved.resolved_commit,
         total_entries,
         truncated,
-        entries: matched_paths,
+        entries: matched_paths.into_iter().map(str::to_owned).collect(),
     })
 }
 
@@ -183,6 +186,8 @@ pub async fn exec_directory_tree(state: &AppState, req: TreeRequest) -> AppResul
 // ============================================================================
 
 /// Extract a token-saving Tree-sitter AST outline of a file (imports and symbol hierarchy with bodies stripped).
+///
+/// Use before reading unfamiliar files. Choose exact line ranges for ambiguous Java overloads.
 #[utoipa::path(
     post,
     path = "/v1/code/outline",
@@ -204,10 +209,12 @@ pub async fn get_file_outline(
     Ok(Json(exec_file_outline(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_file_outline(
     state: &AppState,
     req: OutlineRequest,
 ) -> AppResult<OutlineResponse> {
+    let _timer = crate::timing::Timer::start("file_outline");
     let path = validate_repo_path(&req.path)?;
     let resolved = state
         .repo_manager
@@ -250,6 +257,8 @@ pub async fn exec_file_outline(
 // ============================================================================
 
 /// Read a targeted code segment from a file by AST `symbol_name` or 1-based line range (max 400 lines).
+///
+/// symbol_name takes precedence over lines. Use Class.method(String) for Java overloads. Continue long reads by line without symbol_name.
 #[utoipa::path(
     post,
     path = "/v1/code/read",
@@ -271,7 +280,9 @@ pub async fn read_code_segment(
     Ok(Json(exec_read_code_segment(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_read_code_segment(state: &AppState, req: ReadRequest) -> AppResult<ReadResponse> {
+    let _timer = crate::timing::Timer::start("read_code_segment");
     let path = validate_repo_path(&req.path)?;
     let resolved = state
         .repo_manager
@@ -290,7 +301,7 @@ pub async fn exec_read_code_segment(state: &AppState, req: ReadRequest) -> AppRe
         &state.symbol_cache,
         &meta.blob_sha,
         &path,
-        &source,
+        &search::IndexedSource::new(source.into()),
         req.symbol_name.as_deref(),
         req.start_line,
         req.end_line,
@@ -313,6 +324,8 @@ pub async fn exec_read_code_segment(state: &AppState, req: ReadRequest) -> AppRe
 // ============================================================================
 
 /// Read up to 20 files, AST symbols, or line ranges in a single batched HTTP round-trip.
+///
+/// Group reads at one git_ref. Check each item’s ok and error. Use signatures for Java overloads or omit symbol_name and pass line ranges. Each read is capped at 400 lines.
 #[utoipa::path(
     post,
     path = "/v1/code/read_batch",
@@ -333,10 +346,12 @@ pub async fn read_code_batch(
     Ok(Json(exec_read_code_batch(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_read_code_batch(
     state: &AppState,
     req: ReadBatchRequest,
 ) -> AppResult<ReadBatchResponse> {
+    let _timer = crate::timing::Timer::start("read_code_batch");
     if req.items.is_empty() || req.items.len() > MAX_BATCH_ITEMS {
         return Err(AppError::invalid_input(format!(
             "Field 'items' must contain between 1 and {MAX_BATCH_ITEMS} read requests."
@@ -389,6 +404,7 @@ pub async fn exec_read_code_batch(
         .read_blobs_batch(&resolved, &sha_list)
         .await?;
 
+    let mut indexed = HashMap::new();
     let mut results = Vec::with_capacity(req.items.len());
     for item in req.items {
         let clean_path = match validate_repo_path(&item.path) {
@@ -476,12 +492,14 @@ pub async fn exec_read_code_batch(
             continue;
         };
 
-        let source = String::from_utf8_lossy(raw_bytes);
+        let source = indexed
+            .entry(meta.blob_sha.as_str())
+            .or_insert_with(|| search::IndexedSource::new(String::from_utf8_lossy(raw_bytes)));
         match resolve_read_slice(
             &state.symbol_cache,
             &meta.blob_sha,
             &clean_path,
-            &source,
+            source,
             item.symbol_name.as_deref(),
             item.start_line,
             item.end_line,
@@ -534,7 +552,7 @@ struct ScanEntry {
 impl ScanEntry {
     fn prepare(files: Vec<ops::TreeEntry>, cache: &SymbolCache) -> (Vec<Self>, Vec<String>) {
         let mut missing = HashSet::new();
-        let entries = files
+        let entries: Vec<Self> = files
             .into_iter()
             .map(|file| {
                 let hit = cache.get(&file.blob_sha, &file.path);
@@ -544,6 +562,12 @@ impl ScanEntry {
                 Self { file, hit }
             })
             .collect();
+        tracing::debug!(
+            candidate_files = entries.len(),
+            cache_hits = entries.iter().filter(|e| e.hit.is_some()).count(),
+            missing_blobs = missing.len(),
+            "symbol cache"
+        );
         (entries, missing.into_iter().collect())
     }
 
@@ -560,6 +584,8 @@ impl ScanEntry {
 }
 
 /// Search AST symbol definitions across all supported source files in the repository, ignoring comments and strings.
+///
+/// Use exact for known names, substring for discovery. For Java overloads, reuse the returned line range or specify parameter types. Narrow truncated results with kinds or path_glob.
 #[utoipa::path(
     post,
     path = "/v1/code/symbols",
@@ -580,10 +606,12 @@ pub async fn search_symbols(
     Ok(Json(exec_search_symbols(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_search_symbols(
     state: &AppState,
     req: SymbolSearchRequest,
 ) -> AppResult<SymbolSearchResponse> {
+    let _timer = crate::timing::Timer::start("search_symbols");
     let query = req.query.trim();
     if query.is_empty() {
         return Err(AppError::invalid_input("Field 'query' must not be empty."));
@@ -598,15 +626,16 @@ pub async fn exec_search_symbols(
         .await?;
 
     let max_bytes = state.config.max_file_bytes as u64;
-    let entries = state.repo_manager.list_tree(&resolved, None).await?;
+    let entries = state.repo_manager.full_tree(&resolved).await?;
 
     let candidate_entries: Vec<_> = entries
-        .into_iter()
+        .iter()
         .filter(|e| {
             SupportedLanguage::from_path(&e.path).is_ast_supported()
                 && e.size_bytes.map(|s| s <= max_bytes).unwrap_or(true)
                 && match_optional_glob(glob_matcher.as_ref(), &e.path)
         })
+        .cloned()
         .collect();
 
     let (candidate_entries, missing_shas) =
@@ -620,60 +649,69 @@ pub async fn exec_search_symbols(
     let kinds = req.kinds.clone();
     let match_mode = req.match_mode;
 
-    let mut all_matches: Vec<(search::Relevance, SymbolMatch)> =
-        tokio::task::spawn_blocking(move || {
-            let selector = search::SymbolQuery::new(&query);
-            candidate_entries
-                .par_iter()
-                .flat_map_iter(|item| {
-                    let entry = &item.file;
-                    let Some(index) = item.index(&cache, &fetched_blobs) else {
-                        return Vec::new();
-                    };
-                    let name = selector.in_file(&index);
-                    search::flatten_symbols(&index.symbols)
-                        .into_iter()
-                        .filter(|sym| selector.accepts(&index, sym))
-                        .filter_map(|sym| {
-                            let rank =
-                                search::symbol_rank(sym, name, match_mode, kinds.as_deref())?;
-                            Some((
-                                rank,
-                                SymbolMatch {
-                                    path: entry.path.clone(),
-                                    name: sym.name.clone(),
-                                    qualified_name: sym.qualified_name.clone(),
-                                    kind: sym.kind,
-                                    signature: sym.signature.clone(),
-                                    start_line: sym.start_line,
-                                    end_line: sym.end_line,
-                                },
-                            ))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect()
-        })
-        .await
-        .map_err(|e| AppError::Internal {
-            message: format!("Symbol search task failed: {e}"),
-        })?;
-
-    all_matches.sort_by(|(left, a), (right, b)| {
-        left.cmp(right)
-            .then_with(|| a.path.cmp(&b.path))
-            .then_with(|| a.start_line.cmp(&b.start_line))
-    });
-
-    let total_matches = all_matches.len();
-    let truncated = total_matches > limit;
-    all_matches.truncate(limit);
-
+    let (total_matches, matches) = tokio::task::spawn_blocking(move || {
+        let selector = search::SymbolQuery::new(&query);
+        let indexing = crate::timing::Timer::start("symbols.index");
+        let indexed: Vec<_> = candidate_entries
+            .par_iter()
+            .filter_map(|item| Some((item.file.path.as_str(), item.index(&cache, &fetched_blobs)?)))
+            .collect();
+        drop(indexing);
+        let _ranking = crate::timing::Timer::start("symbols.rank");
+        // Borrow from retained indexes. Break same-line ties in AST order,
+        // matching the previous stable sort even across parallel workers.
+        let mut hits: Vec<_> = indexed
+            .par_iter()
+            .flat_map_iter(|(path, index)| {
+                let name = selector.in_file(index);
+                search::flatten_symbols(&index.symbols)
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(ordinal, sym)| {
+                        if !selector.accepts(index, sym) {
+                            return None;
+                        }
+                        let rank = search::symbol_rank(sym, name, match_mode, kinds.as_deref())?;
+                        Some(((rank, *path, sym.start_line, ordinal), sym))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let total = hits.len();
+        if total > limit {
+            hits.select_nth_unstable_by_key(limit, |hit| hit.0);
+            hits.truncate(limit);
+        }
+        hits.sort_unstable_by_key(|hit| hit.0);
+        let matches = hits
+            .into_iter()
+            .map(|((_, path, _, _), sym)| SymbolMatch {
+                path: path.to_owned(),
+                name: sym.name.clone(),
+                qualified_name: sym.qualified_name.clone(),
+                kind: sym.kind,
+                signature: sym.signature.clone(),
+                start_line: sym.start_line,
+                end_line: sym.end_line,
+            })
+            .collect();
+        (total, matches)
+    })
+    .await
+    .map_err(|e| AppError::Internal {
+        message: format!("Symbol search task failed: {e}"),
+    })?;
+    tracing::debug!(
+        total_matches,
+        returned = total_matches.min(limit),
+        truncated = total_matches > limit,
+        "symbol results"
+    );
     Ok(SymbolSearchResponse {
         resolved_commit: resolved.resolved_commit,
         total_matches,
-        truncated,
-        matches: all_matches.into_iter().map(|(_, m)| m).collect(),
+        truncated: total_matches > limit,
+        matches,
     })
 }
 
@@ -682,6 +720,8 @@ pub async fn exec_search_symbols(
 // ============================================================================
 
 /// Find references/usages of an identifier or regex across the repository with `git grep` pre-filtering and Tree-sitter AST scope filtering.
+///
+/// Prefer literal queries. Use all for text, config and comments, code_only for code, call_sites_only for supported AST calls. Hits are candidate lines, not resolved references. Narrow truncated results with path_glob.
 #[utoipa::path(
     post,
     path = "/v1/code/usages",
@@ -702,10 +742,12 @@ pub async fn find_code_usages(
     Ok(Json(exec_find_code_usages(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_find_code_usages(
     state: &AppState,
     req: UsageSearchRequest,
 ) -> AppResult<UsageSearchResponse> {
+    let _timer = crate::timing::Timer::start("find_code_usages");
     let query = req.query.trim();
     if query.is_empty() {
         return Err(AppError::invalid_input("Field 'query' must not be empty."));
@@ -751,11 +793,21 @@ pub async fn exec_find_code_usages(
     }
 
     let max_bytes = state.config.max_file_bytes as u64;
-    let entries = state.repo_manager.list_tree(&resolved, None).await?;
+    let entries = state
+        .repo_manager
+        .usage_tree(&resolved, grep_candidates.as_ref())
+        .await?;
 
     let candidate_entries: Vec<_> = entries
-        .into_iter()
+        .iter()
         .filter(|e| {
+            if matches!(
+                req.scope_filter,
+                crate::models::UsageScopeFilter::CallSitesOnly
+            ) && !SupportedLanguage::from_path(&e.path).is_ast_supported()
+            {
+                return false;
+            }
             if let Some(ref matched) = grep_candidates {
                 if !matched.contains(&e.path) {
                     return false;
@@ -764,6 +816,7 @@ pub async fn exec_find_code_usages(
             e.size_bytes.map(|s| s <= max_bytes).unwrap_or(true)
                 && match_optional_glob(glob_matcher.as_ref(), &e.path)
         })
+        .cloned()
         .collect();
 
     let unique_shas: Vec<String> = candidate_entries
@@ -782,6 +835,7 @@ pub async fn exec_find_code_usages(
     let scope_filter = req.scope_filter;
 
     let (total_matches, all_usages) = tokio::task::spawn_blocking(move || {
+        let _scan = crate::timing::Timer::start("usages.scan");
         let query = search::UsageQuery {
             regex: &regex,
             is_regex: req.is_regex,
@@ -814,6 +868,12 @@ pub async fn exec_find_code_usages(
     })?;
     let truncated = total_matches > limit;
 
+    tracing::debug!(
+        total_matches,
+        returned = all_usages.len(),
+        truncated,
+        "usage results"
+    );
     Ok(UsageSearchResponse {
         resolved_commit: resolved.resolved_commit,
         total_matches,
@@ -827,6 +887,8 @@ pub async fn exec_find_code_usages(
 // ============================================================================
 
 /// Compare two Git refs (`base_ref` vs `head_ref`) and enrich every diff hunk with affected AST symbols.
+///
+/// For Bitbucket PRs set head_ref to pr:42 and omit base_ref. Start large reviews with include_patch=false. Read deletions at base_commit using old_path when present, additions at head_commit. Narrow truncated diffs with path_glob.
 #[utoipa::path(
     post,
     path = "/v1/code/diff",
@@ -860,7 +922,9 @@ async fn pr_snapshot(
     state.repo_manager.resolve_pr_snapshot(target, &pr).await
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_code_diff(state: &AppState, req: DiffRequest) -> AppResult<DiffResponse> {
+    let _timer = crate::timing::Timer::start("code_diff");
     let context_lines = req.context_lines.unwrap_or(3).min(10);
     let limit_files = req.limit_files.unwrap_or(50).clamp(1, 200);
     let glob_matcher = compile_optional_glob(req.path_glob.as_deref())?;
@@ -918,7 +982,7 @@ pub async fn exec_code_diff(state: &AppState, req: DiffRequest) -> AppResult<Dif
 
     let raw_files = state
         .repo_manager
-        .diff_commits(&resolved, context_lines)
+        .diff_commits(&resolved, context_lines, req.include_patch)
         .await?;
 
     let mut filtered: Vec<_> = raw_files
@@ -1067,6 +1131,8 @@ pub async fn exec_code_diff(state: &AppState, req: DiffRequest) -> AppResult<Dif
 // ============================================================================
 
 /// Inspect commit history for a repository, specific file, or exact AST symbol span (`git log -L`).
+///
+/// Pass path with symbol_name. Specify parameter types for overloaded Java methods.
 #[utoipa::path(
     post,
     path = "/v1/code/history",
@@ -1087,10 +1153,12 @@ pub async fn get_code_history(
     Ok(Json(exec_code_history(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_code_history(
     state: &AppState,
     req: HistoryRequest,
 ) -> AppResult<HistoryResponse> {
+    let _timer = crate::timing::Timer::start("code_history");
     let limit = req.limit.unwrap_or(10).clamp(1, 50);
 
     let clean_path = match req.path.as_deref() {
@@ -1213,6 +1281,8 @@ pub async fn exec_code_history(
 // ============================================================================
 
 /// Find files whose import/use statements reference a target file, module, or symbol.
+///
+/// Import matching is heuristic. Pass path for module context or query for token search. Verify candidates and use find_code_usages for implicit references.
 #[utoipa::path(
     post,
     path = "/v1/code/dependents",
@@ -1233,10 +1303,12 @@ pub async fn find_file_dependents(
     Ok(Json(exec_find_file_dependents(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_find_file_dependents(
     state: &AppState,
     req: DependentsRequest,
 ) -> AppResult<DependentsResponse> {
+    let _timer = crate::timing::Timer::start("find_file_dependents");
     let target_path = match req.path.as_deref() {
         Some(p) if !p.trim().is_empty() => Some(validate_repo_path(p)?),
         _ => None,
@@ -1263,8 +1335,9 @@ pub async fn exec_find_file_dependents(
         .await?;
 
     let mut tokens = Vec::new();
-    if let Some(q) = explicit_query {
-        tokens.push(q);
+    let mut target = None;
+    if let Some(q) = &explicit_query {
+        tokens.push(q.clone());
     }
 
     if let Some(ref p) = target_path {
@@ -1289,6 +1362,7 @@ pub async fn exec_find_file_dependents(
                 message: format!("Target file parse failed: {e}"),
             })?
         };
+        target = Some(Target::new(p, &index));
         for tok in search::derive_import_tokens(p, &index.symbols) {
             if !tokens.contains(&tok) {
                 tokens.push(tok);
@@ -1296,21 +1370,11 @@ pub async fn exec_find_file_dependents(
         }
     }
 
-    if tokens.is_empty() {
-        return Ok(DependentsResponse {
-            resolved_commit: resolved.resolved_commit,
-            matched_tokens: Vec::new(),
-            total_dependents: 0,
-            truncated: false,
-            dependents: Vec::new(),
-        });
-    }
-
     let max_bytes = state.config.max_file_bytes as u64;
-    let entries = state.repo_manager.list_tree(&resolved, None).await?;
+    let entries = state.repo_manager.full_tree(&resolved).await?;
 
     let candidate_entries: Vec<_> = entries
-        .into_iter()
+        .iter()
         .filter(|e| {
             if target_path.as_deref() == Some(e.path.as_str()) {
                 return false;
@@ -1319,6 +1383,7 @@ pub async fn exec_find_file_dependents(
                 && e.size_bytes.map(|s| s <= max_bytes).unwrap_or(true)
                 && match_optional_glob(glob_matcher.as_ref(), &e.path)
         })
+        .cloned()
         .collect();
 
     let (candidate_entries, missing_shas) =
@@ -1332,21 +1397,19 @@ pub async fn exec_find_file_dependents(
     let tokens_clone = tokens.clone();
 
     let mut dependents: Vec<DependentFile> = tokio::task::spawn_blocking(move || {
+        let _scan = crate::timing::Timer::start("dependents.scan");
         candidate_entries
             .par_iter()
             .filter_map(|item| {
                 let entry = &item.file;
                 let index = item.index(&cache, &fetched_blobs)?;
-                let matched_imports: Vec<String> = index
-                    .imports
-                    .iter()
-                    .filter(|imp| {
-                        tokens_clone
-                            .iter()
-                            .any(|tok| search::import_matches_token(imp, tok))
-                    })
-                    .cloned()
-                    .collect();
+                let matched_imports = matched_imports(
+                    &entry.path,
+                    &index,
+                    target.as_ref(),
+                    explicit_query.as_deref(),
+                    &tokens_clone,
+                );
 
                 if matched_imports.is_empty() {
                     None
@@ -1386,12 +1449,13 @@ async fn resolve_read_slice(
     symbol_cache: &Arc<crate::analysis::SymbolCache>,
     blob_sha: &str,
     path: &str,
-    source: &str,
+    file: &search::IndexedSource<'_>,
     symbol_name: Option<&str>,
     start_line_opt: Option<usize>,
     end_line_opt: Option<usize>,
 ) -> AppResult<(Option<String>, usize, usize, usize, String)> {
-    let total_lines = crate::analysis::outline::count_lines(source);
+    let total_lines = file.len();
+    let source = file.source.as_ref();
 
     let (symbol_matched, start_line, end_line) = if let Some(sym_query) = symbol_name {
         let sym_query = sym_query.trim();
@@ -1420,14 +1484,17 @@ async fn resolve_read_slice(
         match search::resolve_symbol(&index, sym_query)? {
             Some(sym) => {
                 let start = sym.start_line.max(1);
-                let end = sym.end_line.min(start + MAX_READ_LINES - 1).max(start);
+                let end = sym
+                    .end_line
+                    .min(start.saturating_add(MAX_READ_LINES - 1))
+                    .max(start);
                 (Some(sym.lookup_name()), start, end)
             }
             None => {
                 let suggestions = search::suggest_symbols(&index.symbols, sym_query, 3);
                 let suggestion = if suggestions.is_empty() {
                     Some(
-                        "Call POST /v1/code/outline to inspect all available symbols in this file."
+                        "Use get_file_outline (POST /v1/code/outline) at the same git_ref, then retry by signature or line range."
                             .to_string(),
                     )
                 } else {
@@ -1446,19 +1513,19 @@ async fn resolve_read_slice(
                 "Field 'start_line' is 1-based and must be >= 1.",
             ));
         }
-        let requested_end = end_line_opt.unwrap_or(start + MAX_READ_LINES - 1);
+        let requested_end = end_line_opt.unwrap_or(start.saturating_add(MAX_READ_LINES - 1));
         if requested_end < start {
             return Err(AppError::invalid_input(format!(
                 "Field 'end_line' ({requested_end}) must be >= 'start_line' ({start})."
             )));
         }
         let capped_end = requested_end
-            .min(start + MAX_READ_LINES - 1)
+            .min(start.saturating_add(MAX_READ_LINES - 1))
             .min(total_lines.max(1));
         (None, start.min(total_lines.max(1)), capped_end)
     };
 
-    let content = search::format_numbered_lines(source, start_line, end_line);
+    let content = file.render(start_line, end_line);
     Ok((symbol_matched, start_line, end_line, total_lines, content))
 }
 
@@ -1552,10 +1619,12 @@ pub async fn list_projects(
     Ok(Json(exec_list_projects(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_list_projects(
     state: &AppState,
     req: ListProjectsRequest,
 ) -> AppResult<ListProjectsResponse> {
+    let _timer = crate::timing::Timer::start("list_projects");
     let limit = req.limit.unwrap_or(25).clamp(1, 100);
     state
         .bitbucket
@@ -1583,10 +1652,12 @@ pub async fn list_repositories(
     Ok(Json(exec_list_repositories(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_list_repositories(
     state: &AppState,
     req: ListRepositoriesRequest,
 ) -> AppResult<ListRepositoriesResponse> {
+    let _timer = crate::timing::Timer::start("list_repositories");
     let project_key = req
         .project_key
         .as_deref()
@@ -1623,10 +1694,12 @@ pub async fn list_branches(
     Ok(Json(exec_list_branches(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_list_branches(
     state: &AppState,
     req: ListBranchesRequest,
 ) -> AppResult<ListBranchesResponse> {
+    let _timer = crate::timing::Timer::start("list_branches");
     validate_identifier(&req.project_key, "project_key")?;
     validate_identifier(&req.repo_slug, "repo_slug")?;
     let limit = req.limit.unwrap_or(30).clamp(1, 100);
@@ -1662,10 +1735,12 @@ pub async fn list_pull_requests(
     Ok(Json(exec_list_pull_requests(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_list_pull_requests(
     state: &AppState,
     req: ListPullRequestsRequest,
 ) -> AppResult<ListPullRequestsResponse> {
+    let _timer = crate::timing::Timer::start("list_pull_requests");
     validate_identifier(&req.project_key, "project_key")?;
     validate_identifier(&req.repo_slug, "repo_slug")?;
     let limit = req.limit.unwrap_or(20).clamp(1, 100);
@@ -1676,6 +1751,8 @@ pub async fn exec_list_pull_requests(
 }
 
 /// Fetch pull request metadata (title, description, source/target refs, reviewers) and optional filtered review comments.
+///
+/// Compare from_commit with the diff head_commit before reviewing. Comments may be incomplete at comments_limit.
 #[utoipa::path(
     post,
     path = "/v1/pr/get",
@@ -1696,10 +1773,12 @@ pub async fn get_pull_request(
     Ok(Json(exec_get_pull_request(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_get_pull_request(
     state: &AppState,
     req: GetPullRequestRequest,
 ) -> AppResult<GetPullRequestResponse> {
+    let _timer = crate::timing::Timer::start("get_pull_request");
     validate_identifier(&req.project_key, "project_key")?;
     validate_identifier(&req.repo_slug, "repo_slug")?;
     let comments_limit = req.comments_limit.unwrap_or(30).clamp(1, 100);
@@ -1716,6 +1795,8 @@ pub async fn exec_get_pull_request(
 }
 
 /// Post a general, reply, or inline file/line comment on a Bitbucket pull request (requires `ENABLE_WRITE_TOOLS=true`).
+///
+/// Post only on explicit request after checking existing feedback and verifying the current PR head. Supply path for inline lines.
 #[utoipa::path(
     post,
     path = "/v1/pr/comment",
@@ -1737,16 +1818,18 @@ pub async fn add_pull_request_comment(
     Ok(Json(exec_add_pull_request_comment(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_add_pull_request_comment(
     state: &AppState,
     mut req: AddPrCommentRequest,
 ) -> AppResult<AddPrCommentResponse> {
+    let _timer = crate::timing::Timer::start("add_pull_request_comment");
     if !state.config.enable_write_tools {
         return Err(AppError::WriteToolsDisabled {
             message: "Write tool 'add_pull_request_comment' is disabled on this server instance."
                 .to_string(),
             suggestion: Some(
-                "Set ENABLE_WRITE_TOOLS=true to allow agents to post pull request comments."
+                "Present the proposed comment to the user. Do not retry while writes are disabled."
                     .to_string(),
             ),
         });

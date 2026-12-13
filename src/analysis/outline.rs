@@ -12,6 +12,7 @@ pub struct ParsedFileIndex {
     pub language: String,
     pub total_lines: usize,
     pub imports: Vec<String>,
+    pub(crate) go_packages: Vec<Vec<String>>,
     pub symbols: Vec<SymbolNode>,
 }
 
@@ -46,6 +47,7 @@ pub(super) fn index_tree(
             language: lang.as_str().to_string(),
             total_lines,
             imports: Vec::new(),
+            go_packages: Vec::new(),
             symbols: Vec::new(),
         };
     };
@@ -56,13 +58,16 @@ pub(super) fn index_tree(
     let mut symbols = Vec::new();
 
     let mut java = None;
+    let mut go_packages = Vec::new();
     match lang {
         SupportedLanguage::Java => {
             let mut facts = Box::<java::JavaFile>::default();
             java::extract_java(root, bytes, None, &mut imports, &mut symbols, &mut facts);
             java = Some(facts);
         }
-        SupportedLanguage::Go => extract_go(root, bytes, &mut imports, &mut symbols),
+        SupportedLanguage::Go => {
+            extract_go(root, bytes, &mut imports, &mut symbols, &mut go_packages)
+        }
         SupportedLanguage::Rust => extract_rust(root, bytes, None, &mut imports, &mut symbols),
         SupportedLanguage::TypeScript | SupportedLanguage::Tsx | SupportedLanguage::JavaScript => {
             extract_ts_js(root, bytes, None, &mut imports, &mut symbols)
@@ -82,6 +87,7 @@ pub(super) fn index_tree(
 
     ParsedFileIndex {
         java,
+        go_packages,
         language: lang.as_str().to_string(),
         total_lines,
         imports,
@@ -189,11 +195,26 @@ fn preceding_doc_comment(node: Node<'_>, bytes: &[u8]) -> Option<String> {
 // Go Extraction
 // ============================================================================
 
-fn extract_go(root: Node<'_>, bytes: &[u8], imports: &mut Vec<String>, out: &mut Vec<SymbolNode>) {
+fn extract_go(
+    root: Node<'_>,
+    bytes: &[u8],
+    imports: &mut Vec<String>,
+    out: &mut Vec<SymbolNode>,
+    packages: &mut Vec<Vec<String>>,
+) {
     let mut cursor = root.walk();
     for child in root.children(&mut cursor) {
         match child.kind() {
             "import_declaration" => {
+                let mut paths = Vec::new();
+                visit_named(child, |node| {
+                    if node.kind() == "import_spec" {
+                        if let Some(path) = node.child_by_field_name("path") {
+                            paths.push(node_text(path, bytes).trim_matches(['"', '`']).to_string());
+                        }
+                    }
+                });
+                packages.push(paths);
                 imports.push(collapse_whitespace(node_text(child, bytes)));
             }
             "type_declaration" => {

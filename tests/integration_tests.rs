@@ -1433,6 +1433,13 @@ async fn test_stateless_mcp_streamable_http_2026_07_28() {
         .unwrap()
         .contains("pr:42"));
 
+    let review = prompt_get["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    for term in ["from_commit", "base_commit", "old_path", "truncated"] {
+        assert!(review.contains(term), "{term}");
+    }
+
     // 7. Resources (`resources/list` & `resources/read`)
     let (st, _, resources_res) = send_mcp_json(
         &app,
@@ -2141,6 +2148,12 @@ async fn rest_and_mcp_contracts() {
         };
         let name = post["operationId"].as_str().unwrap();
         let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        if let Some(tip) = post["description"].as_str() {
+            assert!(
+                tool["description"].as_str().unwrap().contains(tip),
+                "{name}"
+            );
+        }
         for key in ["inputSchema", "outputSchema"] {
             assert_eq!(tool[key]["type"], "object");
             check_schema(&tool[key]);

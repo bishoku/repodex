@@ -1,6 +1,8 @@
 """Validate the HTTP fixtures emitted by rest_and_mcp_contracts against both APIs."""
 
+import hashlib
 import json
+from pathlib import Path
 import sys
 
 from jsonschema import Draft202012Validator as Validator
@@ -58,3 +60,30 @@ check("add_pull_request_comment", False, path=None, line=1)
 check("add_pull_request_comment", True, path=None, line=None)
 assert tools["search_symbols"]["inputSchema"]["properties"]["limit"]["default"] == 30
 print(f"Validated {len(inputs)} REST and MCP contracts")
+
+
+# Compare validation keywords and route bindings with the reviewed v0.2.4
+# baseline. Documentation edits and component descriptions can evolve freely.
+def contract_hash(value):
+    def structural(node):
+        if isinstance(node, list):
+            return [structural(item) for item in node]
+        if isinstance(node, dict):
+            return {k: structural(v) for k, v in node.items()
+                    if not (k in ("description", "summary") and isinstance(v, str))}
+        return node
+
+    payload = json.dumps(structural(value), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+actual = {"REST " + path: contract_hash(operation)
+          for path, operation in spec["paths"].items()}
+actual.update({"MCP " + name: contract_hash(tool) for name, tool in tools.items()})
+actual.update({"Schema " + name: contract_hash(component)
+               for name, component in spec["components"]["schemas"].items()})
+baseline = Path(__file__).with_name("contracts-v1.json")
+expected = json.loads(baseline.read_text(encoding="utf-8"))
+changed = sorted(key for key in actual.keys() | expected.keys()
+                 if actual.get(key) != expected.get(key))
+assert not changed, f"API contract changes require review: {changed}"
