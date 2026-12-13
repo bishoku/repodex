@@ -118,7 +118,9 @@ pub async fn get_directory_tree(
     Ok(Json(exec_directory_tree(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_directory_tree(state: &AppState, req: TreeRequest) -> AppResult<TreeResponse> {
+    let _timer = crate::timing::Timer::start("directory_tree");
     let resolved = state
         .repo_manager
         .ensure_repo_and_resolve(&req.repo_target())
@@ -209,10 +211,12 @@ pub async fn get_file_outline(
     Ok(Json(exec_file_outline(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_file_outline(
     state: &AppState,
     req: OutlineRequest,
 ) -> AppResult<OutlineResponse> {
+    let _timer = crate::timing::Timer::start("file_outline");
     let path = validate_repo_path(&req.path)?;
     let resolved = state
         .repo_manager
@@ -278,7 +282,9 @@ pub async fn read_code_segment(
     Ok(Json(exec_read_code_segment(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_read_code_segment(state: &AppState, req: ReadRequest) -> AppResult<ReadResponse> {
+    let _timer = crate::timing::Timer::start("read_code_segment");
     let path = validate_repo_path(&req.path)?;
     let resolved = state
         .repo_manager
@@ -342,10 +348,12 @@ pub async fn read_code_batch(
     Ok(Json(exec_read_code_batch(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_read_code_batch(
     state: &AppState,
     req: ReadBatchRequest,
 ) -> AppResult<ReadBatchResponse> {
+    let _timer = crate::timing::Timer::start("read_code_batch");
     if req.items.is_empty() || req.items.len() > MAX_BATCH_ITEMS {
         return Err(AppError::invalid_input(format!(
             "Field 'items' must contain between 1 and {MAX_BATCH_ITEMS} read requests."
@@ -546,7 +554,7 @@ struct ScanEntry {
 impl ScanEntry {
     fn prepare(files: Vec<ops::TreeEntry>, cache: &SymbolCache) -> (Vec<Self>, Vec<String>) {
         let mut missing = HashSet::new();
-        let entries = files
+        let entries: Vec<Self> = files
             .into_iter()
             .map(|file| {
                 let hit = cache.get(&file.blob_sha, &file.path);
@@ -556,6 +564,12 @@ impl ScanEntry {
                 Self { file, hit }
             })
             .collect();
+        tracing::debug!(
+            candidate_files = entries.len(),
+            cache_hits = entries.iter().filter(|e| e.hit.is_some()).count(),
+            missing_blobs = missing.len(),
+            "symbol cache"
+        );
         (entries, missing.into_iter().collect())
     }
 
@@ -594,10 +608,12 @@ pub async fn search_symbols(
     Ok(Json(exec_search_symbols(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_search_symbols(
     state: &AppState,
     req: SymbolSearchRequest,
 ) -> AppResult<SymbolSearchResponse> {
+    let _timer = crate::timing::Timer::start("search_symbols");
     let query = req.query.trim();
     if query.is_empty() {
         return Err(AppError::invalid_input("Field 'query' must not be empty."));
@@ -637,10 +653,13 @@ pub async fn exec_search_symbols(
 
     let (total_matches, matches) = tokio::task::spawn_blocking(move || {
         let selector = search::SymbolQuery::new(&query);
+        let indexing = crate::timing::Timer::start("symbols.index");
         let indexed: Vec<_> = candidate_entries
             .par_iter()
             .filter_map(|item| Some((item.file.path.as_str(), item.index(&cache, &fetched_blobs)?)))
             .collect();
+        drop(indexing);
+        let _ranking = crate::timing::Timer::start("symbols.rank");
         // Borrow from retained indexes. Break same-line ties in AST order,
         // matching the previous stable sort even across parallel workers.
         let mut hits: Vec<_> = indexed
@@ -684,6 +703,12 @@ pub async fn exec_search_symbols(
     .map_err(|e| AppError::Internal {
         message: format!("Symbol search task failed: {e}"),
     })?;
+    tracing::debug!(
+        total_matches,
+        returned = total_matches.min(limit),
+        truncated = total_matches > limit,
+        "symbol results"
+    );
     Ok(SymbolSearchResponse {
         resolved_commit: resolved.resolved_commit,
         total_matches,
@@ -719,10 +744,12 @@ pub async fn find_code_usages(
     Ok(Json(exec_find_code_usages(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_find_code_usages(
     state: &AppState,
     req: UsageSearchRequest,
 ) -> AppResult<UsageSearchResponse> {
+    let _timer = crate::timing::Timer::start("find_code_usages");
     let query = req.query.trim();
     if query.is_empty() {
         return Err(AppError::invalid_input("Field 'query' must not be empty."));
@@ -810,6 +837,7 @@ pub async fn exec_find_code_usages(
     let scope_filter = req.scope_filter;
 
     let (total_matches, all_usages) = tokio::task::spawn_blocking(move || {
+        let _scan = crate::timing::Timer::start("usages.scan");
         let query = search::UsageQuery {
             regex: &regex,
             is_regex: req.is_regex,
@@ -842,6 +870,12 @@ pub async fn exec_find_code_usages(
     })?;
     let truncated = total_matches > limit;
 
+    tracing::debug!(
+        total_matches,
+        returned = all_usages.len(),
+        truncated,
+        "usage results"
+    );
     Ok(UsageSearchResponse {
         resolved_commit: resolved.resolved_commit,
         total_matches,
@@ -890,7 +924,9 @@ async fn pr_snapshot(
     state.repo_manager.resolve_pr_snapshot(target, &pr).await
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_code_diff(state: &AppState, req: DiffRequest) -> AppResult<DiffResponse> {
+    let _timer = crate::timing::Timer::start("code_diff");
     let context_lines = req.context_lines.unwrap_or(3).min(10);
     let limit_files = req.limit_files.unwrap_or(50).clamp(1, 200);
     let glob_matcher = compile_optional_glob(req.path_glob.as_deref())?;
@@ -1119,10 +1155,12 @@ pub async fn get_code_history(
     Ok(Json(exec_code_history(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_code_history(
     state: &AppState,
     req: HistoryRequest,
 ) -> AppResult<HistoryResponse> {
+    let _timer = crate::timing::Timer::start("code_history");
     let limit = req.limit.unwrap_or(10).clamp(1, 50);
 
     let clean_path = match req.path.as_deref() {
@@ -1267,10 +1305,12 @@ pub async fn find_file_dependents(
     Ok(Json(exec_find_file_dependents(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_find_file_dependents(
     state: &AppState,
     req: DependentsRequest,
 ) -> AppResult<DependentsResponse> {
+    let _timer = crate::timing::Timer::start("find_file_dependents");
     let target_path = match req.path.as_deref() {
         Some(p) if !p.trim().is_empty() => Some(validate_repo_path(p)?),
         _ => None,
@@ -1359,6 +1399,7 @@ pub async fn exec_find_file_dependents(
     let tokens_clone = tokens.clone();
 
     let mut dependents: Vec<DependentFile> = tokio::task::spawn_blocking(move || {
+        let _scan = crate::timing::Timer::start("dependents.scan");
         candidate_entries
             .par_iter()
             .filter_map(|item| {
@@ -1580,10 +1621,12 @@ pub async fn list_projects(
     Ok(Json(exec_list_projects(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_list_projects(
     state: &AppState,
     req: ListProjectsRequest,
 ) -> AppResult<ListProjectsResponse> {
+    let _timer = crate::timing::Timer::start("list_projects");
     let limit = req.limit.unwrap_or(25).clamp(1, 100);
     state
         .bitbucket
@@ -1611,10 +1654,12 @@ pub async fn list_repositories(
     Ok(Json(exec_list_repositories(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_list_repositories(
     state: &AppState,
     req: ListRepositoriesRequest,
 ) -> AppResult<ListRepositoriesResponse> {
+    let _timer = crate::timing::Timer::start("list_repositories");
     let project_key = req
         .project_key
         .as_deref()
@@ -1651,10 +1696,12 @@ pub async fn list_branches(
     Ok(Json(exec_list_branches(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_list_branches(
     state: &AppState,
     req: ListBranchesRequest,
 ) -> AppResult<ListBranchesResponse> {
+    let _timer = crate::timing::Timer::start("list_branches");
     validate_identifier(&req.project_key, "project_key")?;
     validate_identifier(&req.repo_slug, "repo_slug")?;
     let limit = req.limit.unwrap_or(30).clamp(1, 100);
@@ -1690,10 +1737,12 @@ pub async fn list_pull_requests(
     Ok(Json(exec_list_pull_requests(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_list_pull_requests(
     state: &AppState,
     req: ListPullRequestsRequest,
 ) -> AppResult<ListPullRequestsResponse> {
+    let _timer = crate::timing::Timer::start("list_pull_requests");
     validate_identifier(&req.project_key, "project_key")?;
     validate_identifier(&req.repo_slug, "repo_slug")?;
     let limit = req.limit.unwrap_or(20).clamp(1, 100);
@@ -1726,10 +1775,12 @@ pub async fn get_pull_request(
     Ok(Json(exec_get_pull_request(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_get_pull_request(
     state: &AppState,
     req: GetPullRequestRequest,
 ) -> AppResult<GetPullRequestResponse> {
+    let _timer = crate::timing::Timer::start("get_pull_request");
     validate_identifier(&req.project_key, "project_key")?;
     validate_identifier(&req.repo_slug, "repo_slug")?;
     let comments_limit = req.comments_limit.unwrap_or(30).clamp(1, 100);
@@ -1769,10 +1820,12 @@ pub async fn add_pull_request_comment(
     Ok(Json(exec_add_pull_request_comment(&state, req).await?))
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 pub async fn exec_add_pull_request_comment(
     state: &AppState,
     mut req: AddPrCommentRequest,
 ) -> AppResult<AddPrCommentResponse> {
+    let _timer = crate::timing::Timer::start("add_pull_request_comment");
     if !state.config.enable_write_tools {
         return Err(AppError::WriteToolsDisabled {
             message: "Write tool 'add_pull_request_comment' is disabled on this server instance."

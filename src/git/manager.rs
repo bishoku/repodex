@@ -229,6 +229,7 @@ impl RepoManager {
         target: &RepoTarget,
         fallback: Option<&str>,
     ) -> AppResult<ResolvedRepo> {
+        let _timer = crate::timing::Timer::start("git.resolve");
         target.validate()?;
 
         let key = RepoKey::new(&target.project_key, &target.repo_slug);
@@ -271,11 +272,7 @@ impl RepoManager {
                     let _ = tokio::fs::remove_dir_all(&tmp_path).await;
                 }
 
-                info!(
-                    project = %key.project_key,
-                    repo = %key.repo_slug,
-                    "Lazily cloning bare repository"
-                );
+                info!("Lazily cloning bare repository");
                 if let Err(err) = ops::clone_bare(&self.config, &remote_url, &tmp_path).await {
                     let _ = tokio::fs::remove_dir_all(&tmp_path).await;
                     return Err(err);
@@ -499,8 +496,6 @@ impl RepoManager {
 
                 if let Some((_, removed_meta)) = self.repos.remove(candidate_key) {
                     info!(
-                        project = %candidate_key.project_key,
-                        repo = %candidate_key.repo_slug,
                         freed_bytes = size_bytes,
                         "Evicting idle bare repository to free disk budget"
                     );

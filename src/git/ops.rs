@@ -18,9 +18,16 @@ pub struct TreeEntry {
     pub size_bytes: Option<u64>,
 }
 
+// A timed-out HTTP request must not leave its Git child running.
+fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.kill_on_drop(true);
+    cmd
+}
+
 /// Returns the system `git --version` string.
 pub async fn git_version() -> AppResult<String> {
-    let output = Command::new("git")
+    let output = git_command()
         .arg("--version")
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
@@ -38,7 +45,7 @@ pub async fn git_version() -> AppResult<String> {
 
 /// Build a `git` command pre-configured with non-interactive environment and optional HTTP auth/CA.
 fn build_network_git_cmd(config: &Config, remote_url: &str) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     cmd.env("GIT_ASKPASS", "echo");
 
@@ -51,20 +58,23 @@ fn build_network_git_cmd(config: &Config, remote_url: &str) -> Command {
             let header_value = match config.git_auth_scheme {
                 GitAuthScheme::Bearer => format!("Authorization: Bearer {token}"),
                 GitAuthScheme::Basic => {
-                    let encoded = if token.contains(':') {
-                        BASE64.encode(token.as_bytes())
-                    } else {
-                        BASE64.encode(format!(":{token}").as_bytes())
-                    };
-                    format!("Authorization: Basic {encoded}")
+                    format!("Authorization: Basic {}", basic_credentials(token))
                 }
             };
-            cmd.arg("-c")
-                .arg(format!("http.extraHeader={header_value}"));
+            cmd.env("REPODEX_GIT_HEADER", header_value)
+                .arg("--config-env=http.extraHeader=REPODEX_GIT_HEADER");
         }
     }
 
     cmd
+}
+
+fn basic_credentials(token: &str) -> String {
+    if token.contains(':') {
+        BASE64.encode(token)
+    } else {
+        BASE64.encode(format!(":{token}"))
+    }
 }
 
 /// Redact any accidental Authorization header values from git stderr before logging or returning.
@@ -72,6 +82,9 @@ fn sanitize_git_stderr(stderr: &str, config: &Config) -> String {
     let mut sanitized = stderr.trim().to_string();
     if let Some(ref token) = config.git_auth_token {
         if !token.is_empty() {
+            if config.git_auth_scheme == GitAuthScheme::Basic {
+                sanitized = sanitized.replace(&basic_credentials(token), "<redacted>");
+            }
             sanitized = sanitized.replace(token, "<redacted>");
         }
     }
@@ -80,6 +93,7 @@ fn sanitize_git_stderr(stderr: &str, config: &Config) -> String {
 
 /// Clone a bare repository using `--filter=blob:limit=<max_file_bytes>` and `--no-tags`.
 pub async fn clone_bare(config: &Config, remote_url: &str, dest_dir: &Path) -> AppResult<()> {
+    let _timer = crate::timing::Timer::start("git.clone_bare");
     let mut cmd = build_network_git_cmd(config, remote_url);
     cmd.arg("clone")
         .arg("--bare")
@@ -127,6 +141,7 @@ pub async fn fetch_refspec(
     remote_url: &str,
     refspec: &str,
 ) -> AppResult<()> {
+    let _timer = crate::timing::Timer::start("git.fetch_refspec");
     let mut cmd = build_network_git_cmd(config, remote_url);
     cmd.arg("--git-dir")
         .arg(repo_dir)
@@ -168,7 +183,7 @@ pub async fn fetch_refspec(
 /// Check whether a commit object already exists locally in the bare repository.
 pub async fn commit_exists_locally(repo_dir: &Path, sha: &str) -> bool {
     let target = format!("{sha}^{{commit}}");
-    Command::new("git")
+    git_command()
         .arg("--git-dir")
         .arg(repo_dir)
         .arg("cat-file")
@@ -186,7 +201,7 @@ pub async fn commit_exists_locally(repo_dir: &Path, sha: &str) -> bool {
 /// Resolve a Git revision to a 40-character commit SHA if it exists locally.
 pub async fn rev_parse_commit(repo_dir: &Path, rev: &str) -> Option<String> {
     let target = format!("{rev}^{{commit}}");
-    let output = Command::new("git")
+    let output = git_command()
         .arg("--git-dir")
         .arg(repo_dir)
         .arg("rev-parse")
@@ -231,7 +246,8 @@ pub(crate) async fn list_tree_paths(
     commit_sha: &str,
     paths: &[&str],
 ) -> AppResult<Vec<TreeEntry>> {
-    let mut cmd = Command::new("git");
+    let _timer = crate::timing::Timer::start("git.list_tree_paths");
+    let mut cmd = git_command();
     cmd.arg("--git-dir")
         .arg(repo_dir)
         .arg("ls-tree")
@@ -337,6 +353,7 @@ pub async fn read_blobs_batch(
     blob_shas: &[String],
     max_file_bytes: usize,
 ) -> AppResult<HashMap<String, Vec<u8>>> {
+    let _timer = crate::timing::Timer::start("git.read_blobs_batch");
     if blob_shas.is_empty() {
         return Ok(HashMap::new());
     }
@@ -346,7 +363,6 @@ pub async fn read_blobs_batch(
         .arg(repo_dir)
         .arg("cat-file")
         .arg("--batch")
-        .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -466,13 +482,14 @@ pub async fn grep_matching_files(
     query: &str,
     is_regex: bool,
 ) -> AppResult<Option<std::collections::HashSet<String>>> {
+    let _timer = crate::timing::Timer::start("git.grep_matching_files");
     // Git ERE and Rust regex differ even for valid patterns. Only prefilter
     // literal searches (including regexes containing no metacharacters).
     if query.contains(['\n', '\0']) || (is_regex && regex::escape(query) != query) {
         return Ok(None);
     }
 
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     cmd.arg("--git-dir")
         .arg(repo_dir)
         .arg("grep")
@@ -554,7 +571,8 @@ pub async fn diff_commits(
     context_lines: usize,
     include_patch: bool,
 ) -> AppResult<Vec<RawDiffFile>> {
-    let output = Command::new("git")
+    let _timer = crate::timing::Timer::start("git.diff_commits");
+    let output = git_command()
         .arg("--git-dir")
         .arg(repo_dir)
         .arg("diff")
@@ -729,7 +747,7 @@ pub async fn merge_base(
     base_commit: &str,
     head_commit: &str,
 ) -> AppResult<String> {
-    let output = Command::new("git")
+    let output = git_command()
         .arg("--git-dir")
         .arg(repo_dir)
         .arg("merge-base")
@@ -769,12 +787,13 @@ pub async fn log_commits(
     line_range: Option<(usize, usize)>,
     limit: usize,
 ) -> AppResult<Vec<crate::models::CommitHistoryEntry>> {
+    let _timer = crate::timing::Timer::start("git.log_commits");
     let rev_spec = match base_commit {
         Some(base) => format!("{base}..{commit_sha}"),
         None => commit_sha.to_string(),
     };
 
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     cmd.arg("--git-dir")
         .arg(repo_dir)
         .arg("log")
@@ -884,4 +903,28 @@ mod tests {
         assert_eq!(h.added, [(2, 2)]);
         assert_eq!(h.removed, [(2, 2)]);
     }
+}
+
+#[test]
+fn http_auth_keeps_secrets_out_of_arguments_and_errors() {
+    let cfg = Config {
+        git_auth_token: Some("user:test-secret".into()),
+        git_auth_scheme: GitAuthScheme::Basic,
+        ..Default::default()
+    };
+    let cmd = build_network_git_cmd(&cfg, "https://example.invalid");
+    let encoded = basic_credentials("user:test-secret");
+    let args: Vec<_> = cmd
+        .as_std()
+        .get_args()
+        .map(|s| s.to_string_lossy())
+        .collect();
+    assert!(args.iter().any(|s| s.contains("--config-env=")));
+    assert!(!args
+        .iter()
+        .any(|s| s.contains("test-secret") || s.contains(&encoded)));
+    assert_eq!(
+        sanitize_git_stderr(&format!("user:test-secret {encoded}"), &cfg),
+        "<redacted> <redacted>"
+    );
 }
