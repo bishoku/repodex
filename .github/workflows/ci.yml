@@ -48,7 +48,14 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Run unit and integration tests
-        run: cargo test --all-targets
+        env:
+          REPODEX_CONTRACTS: ${{ runner.temp }}/contracts.json
+        run: cargo test --locked --all-targets
+
+      - name: Validate REST and MCP JSON Schemas
+        run: |
+          python3 -m pip install --quiet jsonschema==4.25.1
+          python3 tests/check_contracts.py "$RUNNER_TEMP/contracts.json"
 
   docker-build:
     name: Docker Build Verification
