@@ -8,6 +8,7 @@ use globset::{Glob, GlobMatcher};
 use rayon::prelude::*;
 use regex::Regex;
 
+use crate::analysis::dependencies::{matched_imports, Target};
 use crate::analysis::languages::SupportedLanguage;
 use crate::analysis::{search, ParsedFileIndex, SymbolCache};
 use crate::api::openapi::{document, SCALAR_DOCS_HTML};
@@ -1296,8 +1297,9 @@ pub async fn exec_find_file_dependents(
         .await?;
 
     let mut tokens = Vec::new();
-    if let Some(q) = explicit_query {
-        tokens.push(q);
+    let mut target = None;
+    if let Some(q) = &explicit_query {
+        tokens.push(q.clone());
     }
 
     if let Some(ref p) = target_path {
@@ -1322,21 +1324,12 @@ pub async fn exec_find_file_dependents(
                 message: format!("Target file parse failed: {e}"),
             })?
         };
+        target = Some(Target::new(p, &index));
         for tok in search::derive_import_tokens(p, &index.symbols) {
             if !tokens.contains(&tok) {
                 tokens.push(tok);
             }
         }
-    }
-
-    if tokens.is_empty() {
-        return Ok(DependentsResponse {
-            resolved_commit: resolved.resolved_commit,
-            matched_tokens: Vec::new(),
-            total_dependents: 0,
-            truncated: false,
-            dependents: Vec::new(),
-        });
     }
 
     let max_bytes = state.config.max_file_bytes as u64;
@@ -1371,16 +1364,13 @@ pub async fn exec_find_file_dependents(
             .filter_map(|item| {
                 let entry = &item.file;
                 let index = item.index(&cache, &fetched_blobs)?;
-                let matched_imports: Vec<String> = index
-                    .imports
-                    .iter()
-                    .filter(|imp| {
-                        tokens_clone
-                            .iter()
-                            .any(|tok| search::import_matches_token(imp, tok))
-                    })
-                    .cloned()
-                    .collect();
+                let matched_imports = matched_imports(
+                    &entry.path,
+                    &index,
+                    target.as_ref(),
+                    explicit_query.as_deref(),
+                    &tokens_clone,
+                );
 
                 if matched_imports.is_empty() {
                     None

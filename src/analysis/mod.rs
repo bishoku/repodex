@@ -1,4 +1,5 @@
 pub mod cache;
+pub(crate) mod dependencies;
 pub mod languages;
 pub mod outline;
 pub mod search;
