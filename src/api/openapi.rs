@@ -3,7 +3,8 @@ use std::sync::LazyLock;
 use serde_json::{json, Value};
 use utoipa::OpenApi;
 
-use crate::api::handlers;
+use crate::api::{contribution, handlers};
+use crate::changes::*;
 use crate::error::ErrorResponse;
 use crate::models::{
     AddPrCommentRequest, AddPrCommentResponse, BranchSummary, CachedRepoStatus, CommentLineType,
@@ -45,6 +46,7 @@ use crate::models::{
         handlers::list_pull_requests,
         handlers::get_pull_request,
         handlers::add_pull_request_comment,
+        contribution::commit_code_changes,contribution::create_pull_request,
     ),
     components(
         schemas(
@@ -104,7 +106,7 @@ use crate::models::{
             CommentLineType,
             AddPrCommentRequest,
             AddPrCommentResponse,
-            ErrorResponse,
+            ErrorResponse,CommitChangesRequest,CommitChangesResponse,CreatePullRequestRequest,CreatePullRequestResponse,FileChange,CommitMode,EditOperation,
         )
     ),
     tags(
@@ -162,6 +164,18 @@ pub fn document() -> &'static Value {
                 }
             }
         }
+        schemas["FileChange"]["oneOf"] = json!([
+            {"properties":{"operation":{"const":"create_file"},"content":{"type":"string"}},"required":["content"]},
+            {"properties":{"operation":{"const":"replace_text"},"old_text":{"type":"string","minLength":1},"new_text":{"type":"string"}},"required":["old_text","new_text"]},
+            {"properties":{"operation":{"const":"replace_lines"},"content":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"}},"required":["content","start_line","end_line"]},
+            {"properties":{"operation":{"enum":["replace_symbol","append_member"]},"symbol_name":{"type":"string"},"content":{"type":"string"}},"required":["content","symbol_name"]}
+        ]);
+        schemas["CommitChangesRequest"]["if"] =
+            json!({"properties":{"mode":{"const":"create_branch"}}});
+        schemas["CommitChangesRequest"]["then"] =
+            json!({"required":["base_branch"],"properties":{"base_branch":{"type":"string"}}});
+        schemas["CommitChangesRequest"]["else"] =
+            json!({"properties":{"base_branch":{"type":"null"}}});
         let path =
             json!({"required":["path"],"properties":{"path":{"type":"string","pattern":r"\S"}}});
         schemas["DependentsRequest"]["anyOf"] = json!([
@@ -192,4 +206,49 @@ pub fn document() -> &'static Value {
         doc
     });
     &DOCUMENT
+}
+
+/// Derive both discovery surfaces from the same deployment settings.
+pub(crate) fn configured(cfg: &crate::Config) -> Value {
+    let mut spec = document().clone();
+    let paths = spec["paths"].as_object_mut().unwrap();
+    if !cfg.enable_write_tools {
+        paths.remove("/v1/pr/comment");
+    }
+    for path in ["/v1/code/commit", "/v1/pr/create"] {
+        if !cfg.enable_code_contribution {
+            paths.remove(path);
+            continue;
+        }
+        let desc = &mut paths.get_mut(path).unwrap()["post"]["description"];
+        *desc = json!(format!(
+            "{} Contribution branch names must start with {}.",
+            desc.as_str().unwrap_or_default(),
+            cfg.code_contribution_branch_prefix
+        ));
+    }
+    let schemas = spec["components"]["schemas"].as_object_mut().unwrap();
+    if !cfg.enable_code_contribution {
+        for name in [
+            "CommitChangesRequest",
+            "CommitChangesResponse",
+            "CreatePullRequestRequest",
+            "CreatePullRequestResponse",
+            "FileChange",
+            "CommitMode",
+            "EditOperation",
+        ] {
+            schemas.remove(name);
+        }
+    }
+    if !cfg.enable_write_tools {
+        for name in [
+            "AddPrCommentRequest",
+            "AddPrCommentResponse",
+            "CommentLineType",
+        ] {
+            schemas.remove(name);
+        }
+    }
+    spec
 }

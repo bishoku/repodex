@@ -483,6 +483,94 @@ impl BitbucketClient {
         Ok(comments)
     }
 
+    pub(crate) async fn create_pull_request(
+        &self,
+        req: crate::changes::CreatePullRequestRequest,
+    ) -> AppResult<crate::changes::CreatePullRequestResponse> {
+        use crate::changes::{self, CreatePullRequestResponse};
+        changes::authorize(
+            &self.config,
+            &req.project_key,
+            &req.repo_slug,
+            &req.source_branch,
+            &req.source_commit,
+        )?;
+        changes::branch(&req.target_branch)?;
+        if req.source_branch == req.target_branch
+            || req.title.trim().is_empty()
+            || req.title.chars().count() > 250
+            || req.description.as_ref().is_some_and(|s| s.len() > 16384)
+        {
+            return Err(AppError::invalid_input("Use distinct branches, a title up to 250 characters and a description up to 16 KiB."));
+        }
+        let url = self.rest_url(&format!(
+            "/projects/{}/repos/{}/pull-requests",
+            req.project_key, req.repo_slug
+        ))?;
+        let remote = self
+            .config
+            .build_remote_url(&req.project_key, &req.repo_slug);
+        let reviewers: Vec<_> = req
+            .reviewers
+            .unwrap_or_default()
+            .into_iter()
+            .map(|name| json!({"user":{"name":name}}))
+            .collect();
+        let repository = json!({"slug":req.repo_slug,"project":{"key":req.project_key}});
+        let body = json!({"title":req.title,"description":req.description.unwrap_or_default(),
+            "fromRef":{"id":format!("refs/heads/{}",req.source_branch),"repository":repository},
+            "toRef":{"id":format!("refs/heads/{}",req.target_branch),"repository":repository},
+            "reviewers":reviewers});
+        changes::verify_source(
+            &self.config,
+            &remote,
+            &req.source_branch,
+            &req.source_commit,
+        )
+        .await?;
+        let response = self.http.post(url).json(&body).send().await.map_err(|_| {
+            AppError::UpstreamGitError {
+                message: "PR creation outcome unknown.".into(),
+                suggestion: Some("Check list_pull_requests before retrying.".into()),
+            }
+        })?;
+        if response.status() == reqwest::StatusCode::CONFLICT {
+            let duplicate = response
+                .text()
+                .await
+                .unwrap_or_default()
+                .contains("DuplicatePullRequestException");
+            return Err(changes::failure(
+                if duplicate {
+                    "PULL_REQUEST_ALREADY_EXISTS"
+                } else {
+                    "PULL_REQUEST_CONFLICT"
+                },
+                axum::http::StatusCode::CONFLICT,
+                "Bitbucket reported a conflict. Check open PRs and branch tips.",
+            ));
+        }
+        let created = parse_bitbucket_response(response).await?;
+        let pr_id = created["id"]
+            .as_u64()
+            .ok_or_else(|| AppError::UpstreamGitError {
+                message: "Missing PR id in Bitbucket response.".into(),
+                suggestion: Some("Check existing PRs before retrying.".into()),
+            })?;
+        tracing::info!(pr_id, "Created contribution pull request");
+        Ok(CreatePullRequestResponse {
+            pr_id,
+            state: created["state"].as_str().unwrap_or("OPEN").into(),
+            title: req.title,
+            source_branch: req.source_branch,
+            target_branch: req.target_branch,
+            url: created
+                .pointer("/links/self/0/href")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        })
+    }
+
     /// `POST /rest/api/1.0/projects/{project}/repos/{repo}/pull-requests/{id}/comments`
     pub async fn add_pull_request_comment(
         &self,

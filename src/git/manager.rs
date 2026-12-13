@@ -224,7 +224,7 @@ impl RepoManager {
         self.resolve_target(target, None).await
     }
 
-    async fn resolve_target(
+    pub(crate) async fn resolve_target(
         &self,
         target: &RepoTarget,
         fallback: Option<&str>,
@@ -454,6 +454,16 @@ impl RepoManager {
                     "Check that the branch, tag, commit SHA, or PR ref exists.".to_string(),
                 ),
             })
+    }
+
+    pub(crate) async fn after_push(&self, key: &RepoKey, branch: &str) {
+        let lock = self.get_fetch_lock(key);
+        let _guard = lock.lock().await;
+        if let Some(mut repo) = self.repos.get_mut(key) {
+            repo.ref_last_synced.remove(branch);
+            repo.ref_last_synced.remove(&format!("refs/heads/{branch}"));
+            repo.ref_last_synced.remove("HEAD");
+        }
     }
 
     /// Enforce `MAX_DISK_BUDGET_BYTES` before cloning a new repository.

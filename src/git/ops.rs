@@ -44,7 +44,7 @@ pub async fn git_version() -> AppResult<String> {
 }
 
 /// Build a `git` command pre-configured with non-interactive environment and optional HTTP auth/CA.
-fn build_network_git_cmd(config: &Config, remote_url: &str) -> Command {
+pub(crate) fn build_network_git_cmd(config: &Config, remote_url: &str) -> Command {
     let mut cmd = git_command();
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     cmd.env("GIT_ASKPASS", "echo");

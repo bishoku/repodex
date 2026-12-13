@@ -906,7 +906,6 @@ async fn test_openapi_31_healthz_auth_and_validation() {
         "/v1/scm/branches",
         "/v1/pr/list",
         "/v1/pr/get",
-        "/v1/pr/comment",
     ] {
         assert!(
             paths.contains_key(expected),
@@ -1301,7 +1300,7 @@ async fn test_stateless_mcp_streamable_http_2026_07_28() {
     .await;
     assert_eq!(st, StatusCode::ACCEPTED);
 
-    // 3. Modern 2026-07-28 `tools/list` -> MUST include resultType: "complete" and all 15 tools
+    // 3. Modern 2026-07-28 `tools/list` -> MUST include resultType: "complete" and the 14 read tools
     let (st, _, list_res) = send_mcp_json(
         &app,
         "POST",
@@ -1317,15 +1316,9 @@ async fn test_stateless_mcp_streamable_http_2026_07_28() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(list_res["result"]["resultType"], "complete");
     let tools = list_res["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 15);
-    let write_tool = tools
-        .iter()
-        .find(|t| t["name"] == "add_pull_request_comment")
-        .expect("add_pull_request_comment tool should exist");
-    assert_eq!(write_tool["annotations"]["readOnlyHint"], false);
+    assert_eq!(tools.len(), 14);
     assert!(tools
         .iter()
-        .filter(|t| t["name"] != "add_pull_request_comment")
         .all(|t| t["annotations"]["readOnlyHint"] == true));
 
     // 4. Modern 2026-07-28 `tools/call` -> get_code_diff returns resultType: "complete", structuredContent & isError: false
@@ -1559,6 +1552,14 @@ async fn spawn_mock_bitbucket_server(main_sha: String, pr_sha: String) -> String
                         }
                     ]
                 }))
+            }).post(|Json(body):Json<Value>|async move {
+                assert_eq!(body["fromRef"]["id"],"refs/heads/repodex/rest");
+                assert_eq!(body["toRef"]["id"],"refs/heads/main");
+                assert_eq!(body["reviewers"][0]["user"]["name"],"alice");
+                if body["title"]=="Duplicate" {
+                    return (StatusCode::CONFLICT,Json(json!({"errors":[{"exceptionName":"DuplicatePullRequestException"}]})));
+                }
+                (StatusCode::CREATED,Json(json!({"id":73,"state":"OPEN","links":{"self":[{"href":"https://example.invalid/pr/73"}]}})))
             }),
         )
         .route(
@@ -2114,6 +2115,8 @@ async fn rest_and_mcp_contracts() {
         .await,
     );
     cfg.enable_write_tools = true;
+    cfg.enable_code_contribution = true;
+    let base = run_git(&repo, &["rev-parse", "main"]);
     let app = build_router(AppState::new(cfg).unwrap());
     let (_, _, spec) = send_json(&app, "GET", "/openapi.json", None, None).await;
     assert_eq!(spec["info"]["version"], env!("CARGO_PKG_VERSION"));
@@ -2125,7 +2128,7 @@ async fn rest_and_mcp_contracts() {
     )
     .await;
     let tools = list["result"]["tools"].as_array().expect("tools/list");
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 17);
 
     fn check_schema(node: &Value) {
         match node {
@@ -2142,7 +2145,9 @@ async fn rest_and_mcp_contracts() {
     }
     let file = "src/main/java/com/example/PaymentService.java";
     let mut cases = json!({});
-    for (uri, entry) in spec["paths"].as_object().unwrap() {
+    let mut paths: Vec<_> = spec["paths"].as_object().unwrap().iter().collect();
+    paths.sort_by_key(|(path, _)| path.as_str() != "/v1/code/commit");
+    for (uri, entry) in paths {
         let Some(post) = entry.get("post") else {
             continue;
         };
@@ -2159,6 +2164,12 @@ async fn rest_and_mcp_contracts() {
             check_schema(&tool[key]);
         }
         let mut args = match name {
+            "commit_code_changes" => {
+                json!({"mode":"create_branch","base_branch":"main","base_commit":base,"branch_name":"repodex/rest","commit_message":"Add tests","changes":[{"operation":"create_file","path":"src/test/java/PayTest.java","content":"class PayTest {}"}]})
+            }
+            "create_pull_request" => {
+                json!({"source_branch":"repodex/rest","source_commit":run_git(&repo,&["rev-parse","repodex/rest"]),"target_branch":"main","title":"Test payment","reviewers":["alice"]})
+            }
             "get_file_outline" | "read_code_segment" | "find_file_dependents" => {
                 json!({"path":file,"git_ref":null})
             }
@@ -2178,10 +2189,32 @@ async fn rest_and_mcp_contracts() {
         }
         let (status, _, rest) = send_json(&app, "POST", uri, Some(args.clone()), None).await;
         assert_eq!(status, StatusCode::OK, "{name}: {rest}");
-        let (_,_,call) = send_mcp_json(&app,"POST",Some(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":args}})),Some("2025-06-18")).await;
+        let mut mcp_args = args.clone();
+        if name == "commit_code_changes" {
+            mcp_args["branch_name"] = json!("repodex/mcp");
+            assert_eq!(
+                rest["commit_sha"],
+                run_git(&repo, &["rev-parse", "repodex/rest"])
+            );
+        }
+        let (_,_,call) = send_mcp_json(&app,"POST",Some(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":mcp_args}})),Some("2025-06-18")).await;
         let result = &call["result"];
         assert_eq!(result["isError"], false, "{name}: {call}");
-        assert_eq!(result["structuredContent"], rest, "{name}");
+        if name == "commit_code_changes" {
+            let mut expected = rest.clone();
+            expected["branch_name"] = json!("repodex/mcp");
+            expected["commit_sha"] = json!(run_git(&repo, &["rev-parse", "repodex/mcp"]));
+            assert_eq!(result["structuredContent"], expected);
+        } else {
+            assert_eq!(result["structuredContent"], rest, "{name}");
+        }
+        if name == "create_pull_request" {
+            let mut duplicate = args.clone();
+            duplicate["title"] = json!("Duplicate");
+            let (status, _, error) = send_json(&app, "POST", uri, Some(duplicate), None).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(error["error_code"], "PULL_REQUEST_ALREADY_EXISTS");
+        }
         cases[name] = json!({"input":args,"output":rest});
     }
     assert_eq!(cases.as_object().unwrap().len(), tools.len());
@@ -2193,4 +2226,190 @@ async fn rest_and_mcp_contracts() {
         )
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn write_discovery_matches_independent_switches() {
+    for (comments, contribution, count) in [
+        (false, false, 14),
+        (true, false, 15),
+        (false, true, 16),
+        (true, true, 17),
+    ] {
+        let data = TempDir::new().unwrap();
+        let mut cfg = test_config(data.path(), data.path());
+        cfg.enable_write_tools = comments;
+        cfg.enable_code_contribution = contribution;
+        cfg.code_contribution_branch_prefix = "agents/".into();
+        let app = build_router(AppState::new(cfg).unwrap());
+        let (_, _, spec) = send_json(&app, "GET", "/openapi.json", None, None).await;
+        let (_, _, list) = send_mcp_json(
+            &app,
+            "POST",
+            Some(json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})),
+            Some("2025-06-18"),
+        )
+        .await;
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), count);
+        for (name, path, on) in [
+            ("add_pull_request_comment", "/v1/pr/comment", comments),
+            ("commit_code_changes", "/v1/code/commit", contribution),
+            ("create_pull_request", "/v1/pr/create", contribution),
+        ] {
+            assert_eq!(spec["paths"].get(path).is_some(), on);
+            let tool = tools.iter().find(|t| t["name"] == name);
+            assert_eq!(tool.is_some(), on);
+            if !on {
+                let (_,_,call)=send_mcp_json(&app,"POST",Some(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":{}}})),Some("2025-06-18")).await;
+                assert!(call["error"].is_object(), "{call}");
+            } else if name != "add_pull_request_comment" {
+                assert!(tool.unwrap()["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("agents/"));
+            }
+        }
+        if !contribution {
+            for (path, body) in [
+                (
+                    "/v1/code/commit",
+                    json!({"project_key":"P","repo_slug":"r","mode":"append_commit","base_commit":"abc","branch_name":"main","commit_message":"hello","changes":[]}),
+                ),
+                (
+                    "/v1/pr/create",
+                    json!({"project_key":"P","repo_slug":"r","source_branch":"main","target_branch":"other","source_commit":"abc","title":"hello"}),
+                ),
+            ] {
+                assert_eq!(
+                    send_json(&app, "POST", path, Some(body), None).await.0,
+                    StatusCode::FORBIDDEN
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn contributions_are_atomic_and_guard_branch_tips() {
+    let upstream = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let repo = create_simple_upstream_repo(upstream.path(), "PAY", "gateway", "example");
+    let mut cfg = test_config(upstream.path(), data.path());
+    cfg.enable_code_contribution = true;
+    let app = build_router(AppState::new(cfg).unwrap());
+    let base = run_git(&repo, &["rev-parse", "main"]);
+    let post = |body| send_json(&app, "POST", "/v1/code/commit", Some(body), None);
+    let create = json!({"project_key":"PAY","repo_slug":"gateway","mode":"create_branch","base_commit":base,"base_branch":"main","branch_name":"repodex/test","commit_message":"add tests","changes":[
+        {"operation":"create_file","path":"Pay.java","content":"class Pay {\n    int run(int x) { return x; }\n    int run(String x) { return 0; }\n}\n"},
+        {"operation":"create_file","path":"data[1].xyz","content":"one\r\ntwo\r\nthree\r\n"}
+    ]});
+    let mut bad = create.clone();
+    bad["branch_name"] = json!("main");
+    assert_eq!(post(bad).await.0, StatusCode::FORBIDDEN);
+    let (status, _, res) = post(create.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["syntax_checked"], json!(["Pay.java"]));
+    assert_eq!(post(create).await.2["error_code"], "BRANCH_ALREADY_EXISTS");
+    let first = run_git(&repo, &["rev-parse", "repodex/test"]);
+    assert_eq!(res["commit_sha"], first);
+    let append = json!({"project_key":"PAY","repo_slug":"gateway","mode":"append_commit","base_commit":first,"branch_name":"repodex/test","commit_message":"cover overload","changes":[
+        {"operation":"replace_symbol","path":"Pay.java","symbol_name":"Pay.run(String)","content":"int run(String x) { return x.length(); }"},
+        {"operation":"append_member","path":"Pay.java","symbol_name":"Pay","content":"void test() {}"},
+        {"operation":"replace_text","path":"data[1].xyz","old_text":"one","new_text":"bir"},
+        {"operation":"replace_lines","path":"data[1].xyz","start_line":3,"end_line":3,"content":"üç"}
+    ]});
+    for edit in [
+        json!({"operation":"replace_symbol","path":"Pay.java","symbol_name":"Pay.run","content":"void run() {}"}),
+        json!({"operation":"append_member","path":"Pay.java","symbol_name":"Pay","content":"int run(int x) { return 2; }"}),
+        json!({"operation":"create_file","path":"README.md/conflict","content":"oops"}),
+        json!({"operation":"create_file","path":"../bad","content":"oops"}),
+        json!({"operation":"create_file","path":"x.json","content":"{"}),
+        json!({"operation":"replace_text","path":"Pay.java","old_text":"int","new_text":"void"}),
+        json!({"operation":"replace_text","path":"Pay.java","old_text":"class Pay","new_text":"class {"}),
+        json!({"operation":"replace_text","path":"Pay.java","old_text":"class Pay","new_text":"class Pay"}),
+    ] {
+        let mut bad = append.clone();
+        bad["changes"] = json!([{"operation":"create_file","path":"A.txt","content":"ok"},edit]);
+        let (status, _, res) = post(bad).await;
+        assert!(status.is_client_error(), "{edit}: {res}");
+    }
+    let mut overlap = append.clone();
+    overlap["changes"][3]["start_line"] = json!(1);
+    assert_eq!(post(overlap).await.2["error_code"], "OVERLAPPING_CHANGES");
+    assert_eq!(run_git(&repo, &["rev-parse", "repodex/test"]), first);
+    let (status, _, res) = post(append.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(
+        post(append.clone()).await.2["error_code"],
+        "BASE_COMMIT_CHANGED"
+    );
+    assert_eq!(run_git(&repo,&["show","repodex/test:Pay.java"]),"class Pay {\n    int run(int x) { return x; }\n    int run(String x) { return x.length(); }\n    void test() {}\n}");
+    assert_eq!(
+        run_git(&repo, &["show", "repodex/test:data[1].xyz"]),
+        "bir\r\ntwo\r\nüç"
+    );
+    let race = |value| {
+        let mut body = append.clone();
+        body["base_commit"] = res["commit_sha"].clone();
+        body["changes"] = json!([{"operation":"replace_text","path":"README.md","old_text":"example","new_text":value}]);
+        post(body)
+    };
+    let (a, b) = tokio::join!(race("A"), race("B"));
+    assert!(
+        matches!(
+            (a.0, b.0),
+            (StatusCode::OK, StatusCode::CONFLICT) | (StatusCode::CONFLICT, StatusCode::OK)
+        ),
+        "{a:?} {b:?}"
+    );
+    assert_eq!(
+        run_git(&repo, &["rev-parse", "repodex/test^"]),
+        res["commit_sha"]
+    );
+    assert_eq!(run_git(&repo, &["rev-parse", "main"]), base);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn contribution_preserves_modes_and_rejects_symlinks_and_gitlinks() {
+    let upstream = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let repo = create_simple_upstream_repo(upstream.path(), "PAY", "gateway", "example");
+    let work = upstream.path().join("fixture");
+    run_git(
+        upstream.path(),
+        &["clone", repo.to_str().unwrap(), "fixture"],
+    );
+    std::os::unix::fs::symlink("README.md", work.join("link")).unwrap();
+    let sha = run_git(&work, &["rev-parse", "HEAD"]);
+    run_git(&work, &["add", "link"]);
+    run_git(&work, &["update-index", "--chmod=+x", "README.md"]);
+    run_git(
+        &work,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000",
+            &sha,
+            "module",
+        ],
+    );
+    run_git(&work, &["commit", "-m", "modes"]);
+    run_git(&work, &["push", "origin", "main"]);
+    let mut cfg = test_config(upstream.path(), data.path());
+    cfg.enable_code_contribution = true;
+    let app = build_router(AppState::new(cfg).unwrap());
+    let mut body = json!({"project_key":"PAY","repo_slug":"gateway","mode":"create_branch","base_commit":run_git(&repo,&["rev-parse","main"]),"base_branch":"main","branch_name":"repodex/test","commit_message":"edit","changes":[]});
+    for path in ["link", "link/file", "module", "module/file"] {
+        body["changes"] = json!([{"operation":"create_file","path":path,"content":"x"}]);
+        let (status, _, result) =
+            send_json(&app, "POST", "/v1/code/commit", Some(body.clone()), None).await;
+        assert!(status.is_client_error(), "{path} {result}");
+    }
+    body["changes"] = json!([{"operation":"replace_text","path":"README.md","old_text":"example","new_text":"changed"}]);
+    let (status, _, result) = send_json(&app, "POST", "/v1/code/commit", Some(body), None).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(run_git(&repo, &["ls-tree", "repodex/test", "README.md"]).starts_with("100755"));
 }

@@ -28,7 +28,7 @@ const PLAYBOOK_URI: &str = "repodex://playbook/workflows";
 
 const SERVER_INSTRUCTIONS: &str = r#"repodex is a stateless Git & Tree-sitter code intelligence server for remote repositories (optimized for Bitbucket Data Center). Follow these rules to maximize accuracy while minimizing token usage and latency:
 
-1. PIN COMMITS: Every code tool returns `resolved_commit` (or `head_commit` in `get_code_diff`). Pass that 40-char SHA as `git_ref` in follow-up calls for consistent reads without fetching locally available commits.
+1. PIN COMMITS: Every code read tool returns `resolved_commit` (or `head_commit` in `get_code_diff`). Pass that 40-char SHA as `git_ref` in follow-up calls for consistent reads without fetching locally available commits.
 2. NEVER DUMP WHOLE FILES BLINDLY: Call `get_file_outline` first to inspect classes, functions, signatures, and line ranges (~90% fewer tokens). Then read only what you need.
 3. BATCH READS: When reading multiple symbols or file segments, use `read_code_batch` (up to 20 items in one call) instead of repeated `read_code_segment` calls.
 4. PR REVIEW WORKFLOW:
@@ -75,7 +75,7 @@ const PLAYBOOK_MARKDOWN: &str = r#"# repodex Agent Playbook
 ## Error Handling Hints
 - `SYMBOL_NOT_FOUND` / `PATH_NOT_FOUND`: Check the `suggestion` field for closest Levenshtein matches or call `get_file_outline` / `get_directory_tree`.
 - `DISK_BUDGET_EXHAUSTED` (HTTP 503): Respect `retry_after_seconds` before retrying.
-- `WRITE_TOOLS_DISABLED` (HTTP 403): Server is in read-only mode; present review comments in your response instead of calling `add_pull_request_comment`.
+- `WRITE_TOOLS_DISABLED` (HTTP 403): PR comments are disabled, present review comments in your response instead of calling `add_pull_request_comment`.
 "#;
 
 /// Official `rmcp` MCP server wrapping `repodex`'s code intelligence handlers.
@@ -86,10 +86,24 @@ pub struct RepodexMcpServer {
 }
 
 impl RepodexMcpServer {
+    fn guidance(&self, source: &str) -> String {
+        let mut text = source
+            .lines()
+            .filter(|line| {
+                self.state.config.enable_write_tools || !line.contains("add_pull_request_comment")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if self.state.config.enable_code_contribution {
+            text.push_str(&format!("\nOnly when authorized, use commit_code_changes on a branch under {}. Pin the branch HEAD. Review the pushed diff before create_pull_request. No build or tests run here.",self.state.config.code_contribution_branch_prefix));
+        }
+        text
+    }
+
     pub fn new(state: Arc<AppState>) -> Self {
         Self {
+            tool_router: Self::contract_router(&state.spec),
             state,
-            tool_router: Self::contract_router(),
         }
     }
 }
@@ -365,6 +379,38 @@ impl RepodexMcpServer {
     ) -> Result<CallToolResult, McpError> {
         to_tool_result(handlers::exec_add_pull_request_comment(&self.state, req).await)
     }
+    #[tool(
+        name = "commit_code_changes",
+        description = "Commit and push changes.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn commit_code_changes(
+        &self,
+        Parameters(req): Parameters<crate::changes::CommitChangesRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        to_tool_result(crate::changes::commit(&self.state, req).await)
+    }
+    #[tool(
+        name = "create_pull_request",
+        description = "Open a pull request.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn create_pull_request(
+        &self,
+        Parameters(req): Parameters<crate::changes::CreatePullRequestRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        to_tool_result(self.state.bitbucket.create_pull_request(req).await)
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -378,7 +424,7 @@ impl ServerHandler for RepodexMcpServer {
                 .build(),
         )
         .with_server_info(Implementation::new("repodex", env!("CARGO_PKG_VERSION")))
-        .with_instructions(SERVER_INSTRUCTIONS)
+        .with_instructions(self.guidance(SERVER_INSTRUCTIONS))
     }
 
     async fn list_resources(
@@ -403,7 +449,7 @@ impl ServerHandler for RepodexMcpServer {
     ) -> Result<ReadResourceResponse, McpError> {
         if request.uri == PLAYBOOK_URI {
             Ok(ReadResourceResult::new(vec![ResourceContents::text(
-                PLAYBOOK_MARKDOWN,
+                self.guidance(PLAYBOOK_MARKDOWN),
                 PLAYBOOK_URI,
             )])
             .into())
@@ -588,9 +634,14 @@ pub fn build_mcp_service(
 }
 
 impl RepodexMcpServer {
-    fn contract_router() -> ToolRouter<Self> {
+    fn contract_router(doc: &serde_json::Value) -> ToolRouter<Self> {
         let mut router = Self::tool_router();
-        let doc = super::openapi::document();
+        let published = doc["paths"].as_object().unwrap();
+        router.map.retain(|name, _| {
+            published
+                .values()
+                .any(|path| path["post"]["operationId"].as_str() == Some(name.as_ref()))
+        });
         for path in doc["paths"].as_object().unwrap().values() {
             let Some(post) = path.get("post") else {
                 continue;

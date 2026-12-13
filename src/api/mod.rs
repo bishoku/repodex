@@ -1,4 +1,5 @@
 pub mod auth;
+mod contribution;
 pub mod handlers;
 pub mod mcp;
 pub mod openapi;
@@ -23,6 +24,7 @@ use crate::git::RepoManager;
 /// Shared application state injected into Axum handlers and the `rmcp` server.
 pub struct AppState {
     pub config: Arc<Config>,
+    pub(crate) spec: serde_json::Value,
     pub repo_manager: Arc<RepoManager>,
     pub symbol_cache: Arc<SymbolCache>,
     pub bitbucket: Arc<BitbucketClient>,
@@ -31,12 +33,15 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: Config) -> crate::error::AppResult<Arc<Self>> {
+        crate::changes::validate_prefix(&config.code_contribution_branch_prefix)?;
+        let spec = openapi::configured(&config);
         let config = Arc::new(config);
         let repo_manager = Arc::new(RepoManager::new(Arc::clone(&config))?);
         let symbol_cache = Arc::new(SymbolCache::new(config.symbol_cache_max_entries));
         let bitbucket = Arc::new(BitbucketClient::new(Arc::clone(&config))?);
         Ok(Arc::new(Self {
             config,
+            spec,
             repo_manager,
             symbol_cache,
             bitbucket,
@@ -72,6 +77,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/scm/branches", post(handlers::list_branches))
         .route("/v1/pr/list", post(handlers::list_pull_requests))
         .route("/v1/pr/get", post(handlers::get_pull_request))
+        .route("/v1/code/commit", post(contribution::commit_code_changes))
+        .route("/v1/pr/create", post(contribution::create_pull_request))
         .route("/v1/pr/comment", post(handlers::add_pull_request_comment))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),

@@ -82,7 +82,7 @@ fn parameter_type(node: Node<'_>, bytes: &[u8]) -> Option<String> {
     }
 }
 
-fn parameters(node: Node<'_>, bytes: &[u8]) -> String {
+pub(crate) fn parameters(node: Node<'_>, bytes: &[u8]) -> String {
     let Some(params) = node.child_by_field_name("parameters") else {
         return "()".into();
     };

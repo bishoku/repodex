@@ -40,8 +40,10 @@ pub struct Config {
     pub max_file_bytes: usize,
     pub symbol_cache_max_entries: u64,
     pub api_auth_token: Option<String>,
-    /// Enable write/mutation tools such as `add_pull_request_comment` (default: `false`).
+    /// Enable PR comments via `add_pull_request_comment` (default: `false`).
     pub enable_write_tools: bool,
+    pub enable_code_contribution: bool,
+    pub code_contribution_branch_prefix: String,
 }
 
 impl fmt::Debug for Config {
@@ -92,6 +94,8 @@ impl Default for Config {
             symbol_cache_max_entries: 20_000,
             api_auth_token: None,
             enable_write_tools: false,
+            enable_code_contribution: false,
+            code_contribution_branch_prefix: "repodex/".into(),
         }
     }
 }
@@ -156,6 +160,13 @@ impl Config {
                 matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
         }
 
+        if let Some(v) = non_empty_env("ENABLE_CODE_CONTRIBUTION") {
+            cfg.enable_code_contribution =
+                matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "on" | "yes");
+        }
+        if let Ok(prefix) = env::var("CODE_CONTRIBUTION_BRANCH_PREFIX") {
+            cfg.code_contribution_branch_prefix = prefix;
+        }
         Ok(cfg)
     }
 
