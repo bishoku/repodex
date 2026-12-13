@@ -31,7 +31,7 @@ flowchart LR
 - **Transparent lazy clone & singleflight sync:** No `initialize` endpoint. Concurrent requests for the same repo/ref coalesce into a single upstream `git clone`/`git fetch`, gated by `SYNC_TTL_SECONDS`. Locally available commit SHAs skip ref refreshes. Partial clones may still need blob downloads.
 - **Disk budget & idle LRU eviction:** Enforces `MAX_DISK_BUDGET_BYTES`. Evicts oldest bare repos idle for at least `IDLE_EVICTION_SECONDS` (default 30 min); returns `503 Service Unavailable` with `Retry-After` if all cached repos are actively leased.
 - **`blob_sha`-keyed Tree-sitter cache & `git grep` + Rayon acceleration:** Parses Java, Go, Rust, TypeScript/TSX, JavaScript, and Python in parallel across CPU cores (with seamless plain-text fallback for `.yaml`, `.md`, `.sql`, etc.), pre-filters `/v1/code/usages` natively via `git grep` over packfiles, caches compact `SymbolNode` hierarchies by Git `blob_sha`, and drops raw AST trees immediately.
-- **OpenAPI 3.1 + Native Stateless MCP (`2026-07-28` via `rmcp`):** Live acyclic OpenAPI 3.1 spec at `/openapi.json`, interactive Scalar docs at `/docs`, and a built-in **stateless Streamable HTTP MCP endpoint** at `POST /mcp` exposing all 15 tools (9 code intelligence + 6 Bitbucket DC SCM/PR workflow tools) directly to MCP clients.
+- **OpenAPI 3.1 + Native Stateless MCP (`2026-07-28` via `rmcp`):** Live acyclic OpenAPI 3.1 spec at `/openapi.json`, interactive Scalar docs at `/docs`, and a built-in **stateless Streamable HTTP MCP endpoint** at `POST /mcp` exposing 14 read tools and up to 3 optional write tools directly to MCP clients.
 
 ---
 
@@ -84,7 +84,7 @@ docker run --rm -p 8080:8080 \
   -e GIT_BASE_URL="https://git.example.com" \
   -e GIT_AUTH_TOKEN="your-pat-token" \
   -v repodex_data:/data \
-  docker.io/bishoku/repodex:v1.0.0
+  docker.io/bishoku/repodex:v1.1.0
 ```
 
 ### Docker Compose
@@ -143,10 +143,58 @@ curl http://localhost:8080/openapi.json
 | `SYMBOL_CACHE_MAX_ENTRIES` | `20000` | Max parsed `blob_sha` symbol tables in RAM |
 | `API_AUTH_TOKEN` | *(empty)* | If set, requires `Authorization: Bearer <token>` on all routes except `/healthz` |
 | `ENABLE_WRITE_TOOLS` | `false` | Set `true` to enable `POST /v1/pr/comment` (`add_pull_request_comment`) |
+| `ENABLE_CODE_CONTRIBUTION` | `false` | Enable commit/push and Bitbucket PR creation together |
+| `CODE_CONTRIBUTION_BRANCH_PREFIX` | `repodex/` | Non-empty branch namespace ending in / |
 | `BITBUCKET_API_BASE_URL` | *(defaults to `GIT_BASE_URL`)* | Optional override when Bitbucket REST API URL differs from Git clone host |
 | `LOG_FORMAT` | `pretty` | `pretty` or `json` structured logging |
 
 ---
+
+## Optional code contribution
+
+Version 1.1 hides disabled tools from MCP discovery, OpenAPI and Scalar. Refresh gateway discovery after changing settings and restarting. There are 14 read tools by default, 15 with comments only, 16 with code contribution only and 17 with both. Existing enabled operations retain their contracts. Direct requests to disabled write endpoints with well-formed bodies return 403.
+
+Enable `ENABLE_CODE_CONTRIBUTION=true` only for trusted callers. Configure API authentication and restrict the Git and Bitbucket account to the intended repositories and permissions. The branch prefix is the only branch restriction. Callers share the namespace and can append to each other's branches. This covers all text paths, including CI configuration. A push can trigger upstream CI. Repodex itself never compiles or runs repository code.
+
+1. Read the base branch and retain its full commit SHA. Use `commit_code_changes` (`POST /v1/code/commit`) only when authorized to **push immediately**. A single request creates one commit with a temporary index, author `Repodex Agent <repodex@localhost>` and no checkout.
+
+```json
+{
+  "project_key": "PAY", "repo_slug": "gateway",
+  "mode": "create_branch", "base_branch": "main",
+  "base_commit": "0123456789abcdef0123456789abcdef01234567",
+  "branch_name": "repodex/payment-tests", "commit_message": "Test empty payments",
+  "changes": [
+    {"operation": "append_member", "path": "src/test/java/PayTest.java",
+     "symbol_name": "PayTest", "content": "@Test void rejectsEmpty() { assertThrows(IllegalArgumentException.class, () -> Pay.parse(\"\")); }"}
+  ]
+}
+```
+
+For follow-up edits use `append_commit`, omit `base_branch` and supply the current contribution branch SHA as `base_commit`. Creation requires an absent destination. Append requires the exact expected tip. Refresh and review conflicts before resubmitting.
+
+| Operation | Input besides path and operation |
+| --- | --- |
+| `create_file` | `content` for a new UTF-8 file |
+| `replace_text` | Unique literal `old_text` and `new_text` |
+| `replace_lines` | Inclusive one-based `start_line`, `end_line` and `content` |
+| `replace_symbol` | Java qualified `symbol_name` such as `Pay.parse(String)` and complete declaration in `content` |
+| `append_member` | Java class, record or interface `symbol_name` and member declarations together in `content` |
+
+All edits refer to the original snapshot. Overlaps, binary data, symlinks and submodules are rejected. Use at most 50 edits, 20 files and 512 KiB of serialized edits per request. Each file must fit `MAX_FILE_BYTES`. Check `syntax_checked` for files parsed with Tree-sitter or JSON. Other UTF-8 files receive text checks only.
+
+2. Inspect the pushed diff with `get_code_diff`. Pass the returned `commit_sha` as `source_commit` to `create_pull_request` (`POST /v1/pr/create`) for the same Bitbucket DC repository.
+
+```json
+{
+  "project_key": "PAY", "repo_slug": "gateway",
+  "source_branch": "repodex/payment-tests", "target_branch": "main",
+  "source_commit": "abcdef0123456789abcdef0123456789abcdef01",
+  "title": "Test empty payments", "description": "Tests pending CI."
+}
+```
+
+The PR tracks the branch. Repodex checks the source tip immediately before requesting creation. PR failure leaves the pushed commit in place. After a timeout or conflict inspect the remote branch and open PRs before retrying.
 
 ## API Tour
 

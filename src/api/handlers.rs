@@ -11,7 +11,7 @@ use regex::Regex;
 use crate::analysis::dependencies::{matched_imports, Target};
 use crate::analysis::languages::SupportedLanguage;
 use crate::analysis::{search, ParsedFileIndex, SymbolCache};
-use crate::api::openapi::{document, SCALAR_DOCS_HTML};
+use crate::api::openapi::SCALAR_DOCS_HTML;
 use crate::api::AppState;
 use crate::error::{AppError, AppResult, ErrorResponse};
 use crate::git::ops;
@@ -67,8 +67,8 @@ pub async fn healthz(State(state): State<Arc<AppState>>) -> AppResult<Json<Healt
 }
 
 /// Serve the OpenAPI 3.1 JSON specification.
-pub async fn openapi_json() -> Json<&'static serde_json::Value> {
-    Json(document())
+pub async fn openapi_json(State(state): State<Arc<AppState>>) -> impl axum::response::IntoResponse {
+    axum::response::IntoResponse::into_response(Json(&state.spec))
 }
 
 /// Serve interactive API documentation UI powered by Scalar.

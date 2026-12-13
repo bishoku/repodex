@@ -1,6 +1,6 @@
 [package]
 name = "repodex"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Stateless Git & Tree-sitter code intelligence REST API for AI coding agents"
@@ -26,6 +26,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 strsim = "0.11"
 thiserror = "2"
+tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["trace", "cors", "timeout", "compression-gzip"] }
@@ -42,4 +43,3 @@ utoipa = { version = "5", features = ["axum_extras", "chrono"] }
 
 [dev-dependencies]
 http-body-util = "0.1"
-tempfile = "3"

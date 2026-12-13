@@ -27,7 +27,7 @@ pub fn parse_file_index(path: &str, source: &str) -> ParsedFileIndex {
 #[cfg(test)]
 thread_local! { pub(super) static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-pub(super) fn parse_tree(lang: SupportedLanguage, source: &str) -> Option<tree_sitter::Tree> {
+pub(crate) fn parse_tree(lang: SupportedLanguage, source: &str) -> Option<tree_sitter::Tree> {
     let mut parser = Parser::new();
     parser.set_language(&lang.ts_language()?).ok()?;
     #[cfg(test)]
@@ -35,7 +35,7 @@ pub(super) fn parse_tree(lang: SupportedLanguage, source: &str) -> Option<tree_s
     parser.parse(source, None)
 }
 
-pub(super) fn index_tree(
+pub(crate) fn index_tree(
     lang: SupportedLanguage,
     source: &str,
     tree: Option<&tree_sitter::Tree>,

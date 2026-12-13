@@ -28,6 +28,13 @@ pub struct ErrorResponse {
 /// Domain error type mapped to HTTP status codes and `ErrorResponse` payloads.
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
+    #[error("{code}: {message}")]
+    Contribution {
+        code: &'static str,
+        status: StatusCode,
+        message: String,
+        suggestion: Option<String>,
+    },
     #[error("Disk budget exhausted: {message}")]
     DiskBudgetExhausted {
         message: String,
@@ -100,6 +107,7 @@ impl AppError {
 
     pub fn status_code(&self) -> StatusCode {
         match self {
+            Self::Contribution { status, .. } => *status,
             Self::DiskBudgetExhausted { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::RepoNotFound { .. }
             | Self::RefNotFound { .. }
@@ -116,6 +124,7 @@ impl AppError {
 
     pub fn error_code(&self) -> &'static str {
         match self {
+            Self::Contribution { code, .. } => code,
             Self::DiskBudgetExhausted { .. } => "DISK_BUDGET_EXHAUSTED",
             Self::RepoNotFound { .. } => "REPO_NOT_FOUND",
             Self::RefNotFound { .. } => "REF_NOT_FOUND",
@@ -142,7 +151,12 @@ impl AppError {
                 suggestion: suggestion.clone(),
                 retry_after_seconds: Some(*retry_after_seconds),
             },
-            Self::RepoNotFound {
+            Self::Contribution {
+                message,
+                suggestion,
+                ..
+            }
+            | Self::RepoNotFound {
                 message,
                 suggestion,
             }

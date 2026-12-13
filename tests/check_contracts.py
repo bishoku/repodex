@@ -42,6 +42,13 @@ def check(name, valid, **changes):
         assert validator.is_valid(args) == valid, (name, args)
 
 
+check("commit_code_changes", False, base_branch=None)
+check("commit_code_changes", False, base_commit="HEAD")
+check("commit_code_changes", False, mode="append_commit")
+check("commit_code_changes", True, mode="append_commit", base_branch=None)
+check("commit_code_changes", False, changes=[])
+check("commit_code_changes", False, changes=[{"operation": "replace_text", "path": "a"}])
+check("create_pull_request", False, source_commit="HEAD")
 check("search_symbols", True, limit=100)
 check("search_symbols", False, limit=101)
 check("search_symbols", False, limit=0)
