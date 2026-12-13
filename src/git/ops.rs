@@ -905,14 +905,14 @@ mod tests {
     }
 }
 
-#[test]
-fn http_auth_keeps_secrets_out_of_arguments_and_errors() {
+#[tokio::test]
+async fn http_auth_keeps_secrets_out_of_arguments_and_errors() {
     let cfg = Config {
         git_auth_token: Some("user:test-secret".into()),
         git_auth_scheme: GitAuthScheme::Basic,
         ..Default::default()
     };
-    let cmd = build_network_git_cmd(&cfg, "https://example.invalid");
+    let mut cmd = build_network_git_cmd(&cfg, "https://example.invalid");
     let encoded = basic_credentials("user:test-secret");
     let args: Vec<_> = cmd
         .as_std()
@@ -923,6 +923,16 @@ fn http_auth_keeps_secrets_out_of_arguments_and_errors() {
     assert!(!args
         .iter()
         .any(|s| s.contains("test-secret") || s.contains(&encoded)));
+    let out = cmd
+        .args(["config", "--get", "http.extraHeader"])
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        format!("Authorization: Basic {encoded}")
+    );
     assert_eq!(
         sanitize_git_stderr(&format!("user:test-secret {encoded}"), &cfg),
         "<redacted> <redacted>"

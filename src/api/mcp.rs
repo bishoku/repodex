@@ -58,7 +58,7 @@ const PLAYBOOK_MARKDOWN: &str = r#"# repodex Agent Playbook
 3. `get_code_diff(project_key, repo_slug, head_ref: "pr:<id>")` — omit `base_ref`; repodex auto-resolves the target branch via Bitbucket DC and computes an AST-enriched merge-base diff (`affected_symbols`). Use `include_patch: false` first on large PRs.
 4. Check from_commit against head_commit and refresh metadata if they differ. Use base_commit and old_path for removed code. Narrow truncated results and check each batch item.
 5. `read_code_batch(project_key, repo_slug, git_ref: "<head_commit>", items: [...])` — read up to 400 lines per item, continuing by line range when needed.
-6. `find_code_usages(query, git_ref: "<head_commit>", scope_filter: "call_sites_only")` — verify all callers of modified methods/functions remain valid.
+6. `find_code_usages(query, git_ref: "<head_commit>", scope_filter: "call_sites_only")` — inspect candidate callers and verify their contracts.
 7. `find_file_dependents(path, git_ref: "<head_commit>")` — check cross-file import impact.
 8. `get_code_history(path, symbol_name, git_ref: "<head_commit>")` — inspect commit rationale before questioning defensive checks.
 9. `add_pull_request_comment(...)` — post concise general or inline (`path`, `line`, `line_type`) review feedback (requires `ENABLE_WRITE_TOOLS=true`).
@@ -501,9 +501,9 @@ impl ServerHandler for RepodexMcpServer {
                 let text = format!(
                     "Review Pull Request #{pr_id} in {project}/{repo} using repodex tools:\n\
                      1. Call `get_pull_request(project_key: \"{project}\", repo_slug: \"{repo}\", pr_id: {pr_id}, include_comments: true)` to read the PR description, reviewers, and existing comments (do not duplicate prior feedback).\n\
-                     2. Call `get_code_diff(project_key: \"{project}\", repo_slug: \"{repo}\", head_ref: \"pr:{pr_id}\")` (omit `base_ref`) and record `head_commit` to pin as `git_ref` in all follow-up calls.\n\
+                     2. Call `get_code_diff(project_key: \"{project}\", repo_slug: \"{repo}\", head_ref: \"pr:{pr_id}\")` (omit `base_ref`) and pin head_commit for subsequent reads of the new version.\n\
                      3. Compare from_commit and head_commit and refresh on mismatch. Narrow truncated diffs by path_glob. Use read_code_batch at head_commit for additions and at base_commit for deletions (old_path for renames). Check item errors and incomplete reads.\n\
-                     4. For modified public functions/methods, run `find_code_usages(scope_filter: \"call_sites_only\")` and `find_file_dependents` to verify no callers or contracts are broken.\n\
+                     4. For modified public functions/methods, run `find_code_usages(scope_filter: \"call_sites_only\")` and `find_file_dependents` to find candidate callers and imports. Verify them in source and state coverage limits.\n\
                      5. When questioning non-obvious logic, check `get_code_history(path, symbol_name)`.\n\
                      6. Present: (a) 2-3 sentence summary, (b) findings ranked by severity (BLOCKER / HIGH / MEDIUM / NIT) with exact `file:line` citations and concrete fixes, (c) call-site impact summary, and (d) recommendation (APPROVE / REQUEST_CHANGES / COMMENT)."
                 );

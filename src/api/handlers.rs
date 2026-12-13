@@ -139,28 +139,26 @@ pub async fn exec_directory_tree(state: &AppState, req: TreeRequest) -> AppResul
     let limit = req.limit.unwrap_or(500).clamp(1, 5000);
     let glob_matcher = compile_optional_glob(req.glob.as_deref())?;
 
-    let raw_entries = state
-        .repo_manager
-        .list_tree(
-            &resolved,
-            if prefix.is_empty() {
-                None
-            } else {
-                Some(prefix)
-            },
-        )
-        .await?;
+    let raw_entries = if prefix.is_empty() {
+        state.repo_manager.full_tree(&resolved).await?
+    } else {
+        state
+            .repo_manager
+            .list_tree(&resolved, Some(prefix))
+            .await?
+            .into()
+    };
 
-    let mut matched_paths: Vec<String> = raw_entries
-        .into_iter()
-        .map(|e| e.path)
+    let mut matched_paths: Vec<&str> = raw_entries
+        .iter()
+        .map(|e| e.path.as_str())
         .filter(|path| {
             let rel = if prefix.is_empty() {
-                path.as_str()
+                *path
             } else {
                 path.strip_prefix(prefix)
                     .and_then(|s| s.strip_prefix('/'))
-                    .unwrap_or(path.as_str())
+                    .unwrap_or(path)
             };
             let depth = rel.split('/').filter(|seg| !seg.is_empty()).count();
             if depth > max_depth {
@@ -179,7 +177,7 @@ pub async fn exec_directory_tree(state: &AppState, req: TreeRequest) -> AppResul
         resolved_commit: resolved.resolved_commit,
         total_entries,
         truncated,
-        entries: matched_paths,
+        entries: matched_paths.into_iter().map(str::to_owned).collect(),
     })
 }
 
