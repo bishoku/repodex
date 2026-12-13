@@ -86,7 +86,7 @@ impl RepodexMcpServer {
     pub fn new(state: Arc<AppState>) -> Self {
         Self {
             state,
-            tool_router: Self::tool_router(),
+            tool_router: Self::contract_router(),
         }
     }
 }
@@ -576,9 +576,93 @@ pub fn build_mcp_service(
         .with_json_response(true)
         .disable_allowed_hosts();
 
+    let server = RepodexMcpServer::new(state);
     StreamableHttpService::new(
-        move || Ok(RepodexMcpServer::new(Arc::clone(&state))),
+        move || Ok(server.clone()),
         Arc::new(NeverSessionManager::default()),
         config,
     )
+}
+
+impl RepodexMcpServer {
+    fn contract_router() -> ToolRouter<Self> {
+        let mut router = Self::tool_router();
+        let doc = super::openapi::document();
+        for path in doc["paths"].as_object().unwrap().values() {
+            let Some(post) = path.get("post") else {
+                continue;
+            };
+            let name = post["operationId"].as_str().unwrap();
+            let tool = &mut router.map.get_mut(name).expect("missing MCP route").attr;
+            let schema = |body: &serde_json::Value| {
+                let mut root = body["content"]["application/json"]["schema"].clone();
+                inline_schema(doc, &mut root);
+                assert_eq!(root["type"], "object", "{name}");
+                let serde_json::Value::Object(schema) = root else {
+                    unreachable!()
+                };
+                Arc::new(schema)
+            };
+            tool.input_schema = schema(&post["requestBody"]);
+            tool.output_schema = Some(schema(&post["responses"]["200"]));
+        }
+        router
+    }
+}
+
+// The OpenAPI component graph is acyclic (covered by the OpenAPI integration
+// test). Inline it so even clients without a reference resolver can use it.
+fn inline_schema(doc: &serde_json::Value, schema: &mut serde_json::Value) {
+    use serde_json::json;
+    let Some(obj) = schema.as_object_mut() else {
+        return;
+    };
+    if let Some(reference) = obj.remove("$ref") {
+        let pointer = reference.as_str().unwrap().strip_prefix('#').unwrap();
+        let mut component = doc
+            .pointer(pointer)
+            .expect("unknown component")
+            .as_object()
+            .unwrap()
+            .clone();
+        // Preserve property descriptions and defaults alongside a reference.
+        component.append(obj);
+        *obj = component;
+    }
+    // Kuadrant 1.0 rejects type arrays, even though 2020-12 permits them.
+    if obj.get("type").is_some_and(|t| t.is_array()) {
+        let types = obj.remove("type").unwrap();
+        let alternatives: Vec<_> = types
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| json!({"type": t}))
+            .collect();
+        if obj.contains_key("anyOf") {
+            obj.entry("allOf")
+                .or_insert(json!([]))
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"anyOf": alternatives}));
+        } else {
+            obj.insert("anyOf".into(), serde_json::Value::Array(alternatives));
+        }
+    }
+    if let Some(props) = obj.get_mut("properties").and_then(|v| v.as_object_mut()) {
+        for property in props.values_mut() {
+            inline_schema(doc, property);
+        }
+    }
+    for key in ["items", "if", "then", "else", "not", "additionalProperties"] {
+        if let Some(child) = obj.get_mut(key) {
+            inline_schema(doc, child);
+        }
+    }
+    for key in ["oneOf", "anyOf", "allOf"] {
+        if let Some(children) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
+            for child in children {
+                inline_schema(doc, child);
+            }
+        }
+    }
 }

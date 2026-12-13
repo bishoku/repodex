@@ -1301,7 +1301,7 @@ async fn test_stateless_mcp_streamable_http_2026_07_28() {
     .await;
     assert_eq!(st, StatusCode::ACCEPTED);
 
-    // 3. Modern 2026-07-28 `tools/list` -> MUST include resultType: "complete" and all 9 tools
+    // 3. Modern 2026-07-28 `tools/list` -> MUST include resultType: "complete" and all 15 tools
     let (st, _, list_res) = send_mcp_json(
         &app,
         "POST",
@@ -2090,5 +2090,94 @@ async fn java_overload_selection_round_trips_across_tools() {
         } else {
             assert_eq!(content["start_line"], 4);
         }
+    }
+}
+
+#[tokio::test]
+async fn rest_and_mcp_contracts() {
+    let upstream = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let repo = create_multilang_upstream_repo(upstream.path(), "PAY", "payment-gateway");
+    let mut cfg = test_config(upstream.path(), data.path());
+    cfg.bitbucket_api_base_url = Some(
+        spawn_mock_bitbucket_server(
+            run_git(&repo, &["rev-parse", "refs/heads/main"]),
+            run_git(&repo, &["rev-parse", "refs/pull-requests/42/from"]),
+        )
+        .await,
+    );
+    cfg.enable_write_tools = true;
+    let app = build_router(AppState::new(cfg).unwrap());
+    let (_, _, spec) = send_json(&app, "GET", "/openapi.json", None, None).await;
+    assert_eq!(spec["info"]["version"], env!("CARGO_PKG_VERSION"));
+    let (_, _, list) = send_mcp_json(
+        &app,
+        "POST",
+        Some(json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})),
+        Some("2025-06-18"),
+    )
+    .await;
+    let tools = list["result"]["tools"].as_array().expect("tools/list");
+    assert_eq!(tools.len(), 15);
+
+    fn check_schema(node: &Value) {
+        match node {
+            Value::Object(map) => {
+                assert!(!map.contains_key("$ref"));
+                if let Some(kind) = map.get("type") {
+                    assert!(kind.is_string(), "Kuadrant requires a scalar type: {node}");
+                }
+                map.values().for_each(check_schema);
+            }
+            Value::Array(items) => items.iter().for_each(check_schema),
+            _ => {}
+        }
+    }
+    let file = "src/main/java/com/example/PaymentService.java";
+    let mut cases = json!({});
+    for (uri, entry) in spec["paths"].as_object().unwrap() {
+        let Some(post) = entry.get("post") else {
+            continue;
+        };
+        let name = post["operationId"].as_str().unwrap();
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        for key in ["inputSchema", "outputSchema"] {
+            assert_eq!(tool[key]["type"], "object");
+            check_schema(&tool[key]);
+        }
+        let mut args = match name {
+            "get_file_outline" | "read_code_segment" | "find_file_dependents" => {
+                json!({"path":file,"git_ref":null})
+            }
+            "read_code_batch" => {
+                json!({"items":[{"path":file,"start_line":null},{"path":"missing.java"}]})
+            }
+            "search_symbols" | "find_code_usages" => json!({"query":"charge","limit":null}),
+            "get_code_diff" => json!({"head_ref":"pr:42","base_ref":"main"}),
+            "list_repositories" => json!({"project_key":"PAY"}),
+            "get_pull_request" => json!({"pr_id":42}),
+            "add_pull_request_comment" => json!({"pr_id":42,"text":"Review","path":file,"line":20}),
+            _ => json!({}),
+        };
+        if !matches!(name, "list_projects" | "list_repositories") {
+            args["project_key"] = json!("PAY");
+            args["repo_slug"] = json!("payment-gateway");
+        }
+        let (status, _, rest) = send_json(&app, "POST", uri, Some(args.clone()), None).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {rest}");
+        let (_,_,call) = send_mcp_json(&app,"POST",Some(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":args}})),Some("2025-06-18")).await;
+        let result = &call["result"];
+        assert_eq!(result["isError"], false, "{name}: {call}");
+        assert_eq!(result["structuredContent"], rest, "{name}");
+        cases[name] = json!({"input":args,"output":rest});
+    }
+    assert_eq!(cases.as_object().unwrap().len(), tools.len());
+    // CI runs Draft 2020-12 validation without adding a Rust runtime dependency.
+    if let Some(path) = std::env::var_os("REPODEX_CONTRACTS") {
+        std::fs::write(
+            path,
+            serde_json::to_vec(&json!({"tools":tools,"spec":spec,"cases":cases})).unwrap(),
+        )
+        .unwrap();
     }
 }

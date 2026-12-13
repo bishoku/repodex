@@ -198,7 +198,7 @@ pub struct TreeRequest {
 
     /// Maximum directory depth relative to `path_prefix` (default: `4`, max: `15`).
     #[serde(default)]
-    #[schema(example = 4, minimum = 1, maximum = 15)]
+    #[schema(example = 4, minimum = 1, maximum = 15, default = 4)]
     pub max_depth: Option<usize>,
 
     /// Optional glob filter applied to file paths (e.g. `"*.java"`, `"**/*.rs"`).
@@ -208,7 +208,7 @@ pub struct TreeRequest {
 
     /// Maximum number of file entries to return (default: `500`, max: `5000`).
     #[serde(default)]
-    #[schema(example = 500, minimum = 1, maximum = 5000)]
+    #[schema(example = 500, minimum = 1, maximum = 5000, default = 500)]
     pub limit: Option<usize>,
 }
 
@@ -464,7 +464,7 @@ pub struct ReadRequest {
 
     /// Optional 1-based inclusive start line (used when `symbol_name` is omitted; defaults to `1`).
     #[serde(default)]
-    #[schema(example = 1, minimum = 1)]
+    #[schema(example = 1, minimum = 1, default = 1)]
     pub start_line: Option<usize>,
 
     /// Optional 1-based inclusive end line (capped at 400 lines per call).
@@ -550,7 +550,7 @@ pub struct SymbolSearchRequest {
 
     /// Maximum number of symbol matches to return (default: `30`, max: `100`).
     #[serde(default)]
-    #[schema(example = 30, minimum = 1, maximum = 100)]
+    #[schema(example = 30, minimum = 1, maximum = 100, default = 30)]
     pub limit: Option<usize>,
 }
 
@@ -636,7 +636,7 @@ pub struct UsageSearchRequest {
 
     /// Treat `query` as a regular expression when `true`; otherwise match literal text (default: `false`).
     #[serde(default)]
-    #[schema(example = false)]
+    #[schema(example = false, default = false)]
     pub is_regex: bool,
 
     /// AST scope filter: `all`, `code_only` (default), or `call_sites_only`.
@@ -650,12 +650,12 @@ pub struct UsageSearchRequest {
 
     /// Number of context lines to include above and below each matched line (default: `2`, max: `5`).
     #[serde(default)]
-    #[schema(example = 2, minimum = 0, maximum = 5)]
+    #[schema(example = 2, minimum = 0, maximum = 5, default = 2)]
     pub context_lines: Option<usize>,
 
     /// Maximum number of usage matches to return (default: `40`, max: `100`).
     #[serde(default)]
-    #[schema(example = 40, minimum = 1, maximum = 100)]
+    #[schema(example = 40, minimum = 1, maximum = 100, default = 40)]
     pub limit: Option<usize>,
 }
 
@@ -735,18 +735,18 @@ pub struct DiffRequest {
 
     /// Number of unified diff context lines per hunk (default: `3`, max: `10`).
     #[serde(default)]
-    #[schema(example = 3, minimum = 0, maximum = 10)]
+    #[schema(example = 3, minimum = 0, maximum = 10, default = 3)]
     pub context_lines: Option<usize>,
 
     /// Whether to include raw unified diff patch text per hunk (default: `true`).
     /// Set to `false` for a compact structural summary of changed files and affected symbols.
     #[serde(default = "default_true")]
-    #[schema(example = true)]
+    #[schema(example = true, default = true)]
     pub include_patch: bool,
 
     /// Maximum number of changed files to return (default: `50`, max: `200`).
     #[serde(default)]
-    #[schema(example = 50, minimum = 1, maximum = 200)]
+    #[schema(example = 50, minimum = 1, maximum = 200, default = 50)]
     pub limit_files: Option<usize>,
 }
 
@@ -861,7 +861,7 @@ pub struct HistoryRequest {
 
     /// Maximum number of commits to return (default: `10`, max: `50`).
     #[serde(default)]
-    #[schema(example = 10, minimum = 1, maximum = 50)]
+    #[schema(example = 10, minimum = 1, maximum = 50, default = 10)]
     pub limit: Option<usize>,
 }
 
@@ -916,9 +916,11 @@ pub struct ReadBatchItem {
     pub symbol_name: Option<String>,
     /// Optional 1-based inclusive start line (used when `symbol_name` is omitted).
     #[serde(default)]
+    #[schema(minimum = 1, default = 1)]
     pub start_line: Option<usize>,
     /// Optional 1-based inclusive end line (capped at 400 lines per item).
     #[serde(default)]
+    #[schema(minimum = 1)]
     pub end_line: Option<usize>,
 }
 
@@ -939,6 +941,7 @@ pub struct ReadBatchRequest {
     pub git_ref: Option<String>,
 
     /// List of 1 to 20 read items to fetch in a single batched call.
+    #[schema(min_items = 1, max_items = 20)]
     pub items: Vec<ReadBatchItem>,
 }
 
@@ -1016,7 +1019,7 @@ pub struct DependentsRequest {
 
     /// Maximum number of dependent files to return (default: `50`, max: `200`).
     #[serde(default)]
-    #[schema(example = 50, minimum = 1, maximum = 200)]
+    #[schema(example = 50, minimum = 1, maximum = 200, default = 50)]
     pub limit: Option<usize>,
 }
 
@@ -1085,7 +1088,7 @@ pub struct ListProjectsRequest {
 
     /// Maximum number of projects to return (default: `25`, max: `100`).
     #[serde(default)]
-    #[schema(example = 25, minimum = 1, maximum = 100)]
+    #[schema(example = 25, minimum = 1, maximum = 100, default = 25)]
     pub limit: Option<usize>,
 }
 
@@ -1129,7 +1132,7 @@ pub struct ListRepositoriesRequest {
 
     /// Maximum number of repositories to return (default: `25`, max: `100`).
     #[serde(default)]
-    #[schema(example = 25, minimum = 1, maximum = 100)]
+    #[schema(example = 25, minimum = 1, maximum = 100, default = 25)]
     pub limit: Option<usize>,
 }
 
@@ -1183,7 +1186,7 @@ pub struct ListBranchesRequest {
 
     /// Maximum number of branches to return (default: `30`, max: `100`).
     #[serde(default)]
-    #[schema(example = 30, minimum = 1, maximum = 100)]
+    #[schema(example = 30, minimum = 1, maximum = 100, default = 30)]
     pub limit: Option<usize>,
 }
 
@@ -1254,7 +1257,7 @@ pub struct ListPullRequestsRequest {
 
     /// Maximum number of pull requests to return (default: `20`, max: `100`).
     #[serde(default)]
-    #[schema(example = 20, minimum = 1, maximum = 100)]
+    #[schema(example = 20, minimum = 1, maximum = 100, default = 20)]
     pub limit: Option<usize>,
 }
 
@@ -1315,12 +1318,12 @@ pub struct GetPullRequestRequest {
     /// Include filtered review comments and reviewer decisions (default: `true`).
     /// Noisy `RESCOPED`/`OPENED` events are stripped automatically to save agent tokens.
     #[serde(default = "default_true")]
-    #[schema(example = true)]
+    #[schema(example = true, default = true)]
     pub include_comments: bool,
 
     /// Maximum number of review comments to include when `include_comments` is `true` (default: `30`, max: `100`).
     #[serde(default)]
-    #[schema(example = 30, minimum = 1, maximum = 100)]
+    #[schema(example = 30, minimum = 1, maximum = 100, default = 30)]
     pub comments_limit: Option<usize>,
 }
 
@@ -1436,7 +1439,7 @@ pub struct AddPrCommentRequest {
 
     /// Optional 1-based line number (requires `path`) for an inline diff comment.
     #[serde(default)]
-    #[schema(example = 20)]
+    #[schema(example = 20, minimum = 1)]
     pub line: Option<usize>,
 
     /// Line side for inline diff comments (`ADDED`, `REMOVED`, or `CONTEXT`; default: `ADDED`).

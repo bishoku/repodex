@@ -1,3 +1,6 @@
+use std::sync::LazyLock;
+
+use serde_json::{json, Value};
 use utoipa::OpenApi;
 
 use crate::api::handlers;
@@ -21,7 +24,6 @@ use crate::models::{
 #[openapi(
     info(
         title = "repodex — Stateless Git & Tree-sitter Code Intelligence API",
-        version = "0.2.3",
         description = "Lightweight, stateless REST & MCP (Streamable HTTP 2026-07-28) API providing structural code reading, batched reads, Tree-sitter AST symbol outlines, AST-aware diffs (with automatic Bitbucket PR base resolution), symbol commit history, reverse-import dependents, symbol search, git-grep-accelerated AST usage discovery, and Bitbucket Data Center SCM/PR workflow tools.",
         license(name = "MIT", identifier = "MIT")
     ),
@@ -127,3 +129,67 @@ pub const SCALAR_DOCS_HTML: &str = r#"<!doctype html>
   </body>
 </html>
 "#;
+
+/// Shared OpenAPI 3.1 source for REST and MCP. Add JSON Schema constraints
+/// that are not expressible by utoipa's field attributes.
+pub fn document() -> &'static Value {
+    static DOCUMENT: LazyLock<Value> = LazyLock::new(|| {
+        let mut doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schemas = &mut doc["components"]["schemas"];
+        for (name, schema) in schemas.as_object_mut().unwrap() {
+            if !(name.ends_with("Request") || name == "ReadBatchItem" || name == "RepoTarget") {
+                continue;
+            }
+            for (key, field) in schema["properties"].as_object_mut().unwrap() {
+                match key.as_str() {
+                    "project_key" | "repo_slug" => {
+                        field["pattern"] = json!("^[A-Za-z0-9_.-]+$");
+                        field["maxLength"] = json!(128);
+                        field["not"] = json!({"pattern": r"^\.$|\.\."});
+                    }
+                    "git_ref" | "head_ref" => {
+                        field["maxLength"] = json!(256);
+                        field["pattern"] = json!(r"\S");
+                    }
+                    "query" | "text" | "path" | "symbol_name" if name != "DependentsRequest" => {
+                        field["pattern"] = json!(r"\S");
+                    }
+                    "match_mode" => field["default"] = json!(MatchMode::default()),
+                    "scope_filter" => field["default"] = json!(UsageScopeFilter::default()),
+                    "state" => field["default"] = json!(PullRequestState::default()),
+                    "line_type" => field["default"] = json!(CommentLineType::default()),
+                    _ => {}
+                }
+            }
+        }
+        let path =
+            json!({"required":["path"],"properties":{"path":{"type":"string","pattern":r"\S"}}});
+        schemas["DependentsRequest"]["anyOf"] = json!([
+            path, {"required":["query"],"properties":{"query":{"type":"string","pattern":r"\S"}}}
+        ]);
+        for (name, key, kind) in [
+            ("HistoryRequest", "symbol_name", "string"),
+            ("AddPrCommentRequest", "line", "integer"),
+        ] {
+            schemas[name]["if"] = json!({"required":[key],"properties":{(key):{"type":kind}}});
+            schemas[name]["then"] = path.clone();
+        }
+        for schema in schemas.as_object_mut().unwrap().values_mut() {
+            for field in [
+                "resolved_commit",
+                "head_commit",
+                "base_commit",
+                "commit_sha",
+            ] {
+                if let Some(prop) = schema
+                    .get_mut("properties")
+                    .and_then(|props| props.get_mut(field))
+                {
+                    prop["pattern"] = json!("^[0-9a-fA-F]{40}$");
+                }
+            }
+        }
+        doc
+    });
+    &DOCUMENT
+}

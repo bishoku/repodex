@@ -7,11 +7,10 @@ use axum::Json;
 use globset::{Glob, GlobMatcher};
 use rayon::prelude::*;
 use regex::Regex;
-use utoipa::OpenApi;
 
 use crate::analysis::languages::SupportedLanguage;
 use crate::analysis::{search, ParsedFileIndex, SymbolCache};
-use crate::api::openapi::{ApiDoc, SCALAR_DOCS_HTML};
+use crate::api::openapi::{document, SCALAR_DOCS_HTML};
 use crate::api::AppState;
 use crate::error::{AppError, AppResult, ErrorResponse};
 use crate::git::ops;
@@ -67,8 +66,8 @@ pub async fn healthz(State(state): State<Arc<AppState>>) -> AppResult<Json<Healt
 }
 
 /// Serve the OpenAPI 3.1 JSON specification.
-pub async fn openapi_json() -> Json<utoipa::openapi::OpenApi> {
-    Json(ApiDoc::openapi())
+pub async fn openapi_json() -> Json<&'static serde_json::Value> {
+    Json(document())
 }
 
 /// Serve interactive API documentation UI powered by Scalar.
