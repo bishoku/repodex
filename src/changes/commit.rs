@@ -20,6 +20,55 @@ fn remote_error() -> AppError {
     }
 }
 
+// Git diagnostics may contain arbitrary hook text, credentials and URLs.
+// Expose only known categories, never raw stdout/stderr.
+fn push_error(stdout: &[u8], stderr: &[u8]) -> AppError {
+    let detail = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(stderr),
+        String::from_utf8_lossy(stdout)
+    )
+    .to_ascii_lowercase();
+    let has = |terms: &[&str]| terms.iter().any(|s| detail.contains(s));
+    let message = if has(&[
+        "verify committer",
+        "committer email",
+        "committer identity",
+        "author email",
+        "committer does not match",
+        "not committed by",
+        "not the committer",
+        "committer must",
+        "you can only push your own commits",
+    ]) {
+        "Remote reported a commit identity restriction. Check GIT_USER_NAME and GIT_USER_EMAIL against the authenticated Bitbucket account."
+    } else if has(&[
+        "stale info",
+        "cannot lock ref",
+        "non-fast-forward",
+        "fetch first",
+    ]) {
+        "Remote reported a branch conflict. Refresh the branch tip and review concurrent changes."
+    } else if has(&[
+        "authentication failed",
+        "permission denied",
+        "access denied",
+        "not permitted",
+        "not allowed to push",
+        "protected branch",
+        "branch permissions",
+        "returned error: 403",
+        "returned error: 401",
+    ]) {
+        "Remote reported an authentication or authorization failure. Check credentials and branch write permissions."
+    } else if has(&["pre-receive hook declined", "hook declined"]) {
+        "Remote hook declined the push. Check repository and project hook policies in Bitbucket."
+    } else {
+        "Remote rejected the update or the push outcome is unknown."
+    };
+    failure("PUSH_REJECTED", StatusCode::CONFLICT, message)
+}
+
 async fn remote_head(cfg: &Config, url: &str, branch: &str) -> AppResult<Option<String>> {
     let name = format!("refs/heads/{branch}");
     let out = ops::build_network_git_cmd(cfg, url)
@@ -78,10 +127,10 @@ impl Workspace<'_> {
             .arg(&self.repo.repo_path)
             .env("GIT_INDEX_FILE", self.index)
             .env("GIT_LITERAL_PATHSPECS", "1")
-            .env("GIT_AUTHOR_NAME", "Repodex Agent")
-            .env("GIT_AUTHOR_EMAIL", "repodex@localhost")
-            .env("GIT_COMMITTER_NAME", "Repodex Agent")
-            .env("GIT_COMMITTER_EMAIL", "repodex@localhost");
+            .env("GIT_AUTHOR_NAME", &self.cfg.git_user_name)
+            .env("GIT_AUTHOR_EMAIL", &self.cfg.git_user_email)
+            .env("GIT_COMMITTER_NAME", &self.cfg.git_user_name)
+            .env("GIT_COMMITTER_EMAIL", &self.cfg.git_user_email);
         cmd
     }
 
@@ -188,11 +237,7 @@ impl Workspace<'_> {
             .await
             .map_err(git_error)?;
         if !out.status.success() {
-            return Err(failure(
-                "PUSH_REJECTED",
-                StatusCode::CONFLICT,
-                "Remote rejected the update or the push outcome is unknown.",
-            ));
+            return Err(push_error(&out.stdout, &out.stderr));
         }
         verify_source(self.cfg, &self.repo.remote_url, &req.branch_name, sha).await
     }
@@ -353,4 +398,32 @@ pub(crate) async fn commit(
         files_changed,
         syntax_checked,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn push_errors_only_expose_known_categories() {
+        for (reason, expected) in [
+            ("Verify Committer", "GIT_USER_EMAIL"),
+            ("pre-receive hook declined", "hook policies"),
+            ("authentication failed", "permissions"),
+            ("stale info", "branch conflict"),
+            ("unknown error", "outcome is unknown"),
+        ] {
+            let raw = format!(
+                "remote: {reason} https://secret@example.org/private Authorization: bearer secret"
+            );
+            for err in [
+                push_error(raw.as_bytes(), b""),
+                push_error(b"", raw.as_bytes()),
+            ] {
+                assert_eq!(err.error_code(), "PUSH_REJECTED");
+                let response = err.to_response_body();
+                assert!(response.message.contains(expected));
+                assert!(!serde_json::to_string(&response).unwrap().contains("secret"));
+            }
+        }
+    }
 }

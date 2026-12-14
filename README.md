@@ -84,7 +84,7 @@ docker run --rm -p 8080:8080 \
   -e GIT_BASE_URL="https://git.example.com" \
   -e GIT_AUTH_TOKEN="your-pat-token" \
   -v repodex_data:/data \
-  docker.io/bishoku/repodex:v1.1.0
+  docker.io/bishoku/repodex:v1.1.1
 ```
 
 ### Docker Compose
@@ -133,6 +133,8 @@ curl http://localhost:8080/openapi.json
 | `GIT_BASE_URL` | `https://bitbucket.example.com` | Upstream Git host base URL |
 | `GIT_URL_TEMPLATE` | `{base_url}/scm/{project}/{repo}.git` | Clone URL template (`{base_url}`, `{project}`, `{repo}`) |
 | `GIT_AUTH_TOKEN` | *(empty)* | Optional PAT token passed via `Authorization` header |
+| `GIT_USER_NAME` | `Repodex Agent` | Display name for both commit author and committer |
+| `GIT_USER_EMAIL` | `repodex@localhost` | Email for both commit author and committer |
 | `GIT_AUTH_SCHEME` | `bearer` | `bearer` or `basic` |
 | `GIT_SSL_CAINFO` | *(empty)* | Optional custom CA bundle path for `git` |
 | `DATA_DIR` | `./data/repos` | Directory storing bare repositories |
@@ -156,7 +158,11 @@ Version 1.1 hides disabled tools from MCP discovery, OpenAPI and Scalar. Refresh
 
 Enable `ENABLE_CODE_CONTRIBUTION=true` only for trusted callers. Configure API authentication and restrict the Git and Bitbucket account to the intended repositories and permissions. The branch prefix is the only branch restriction. Callers share the namespace and can append to each other's branches. This covers all text paths, including CI configuration. A push can trigger upstream CI. Repodex itself never compiles or runs repository code.
 
-1. Read the base branch and retain its full commit SHA. Use `commit_code_changes` (`POST /v1/code/commit`) only when authorized to **push immediately**. A single request creates one commit with a temporary index, author `Repodex Agent <repodex@localhost>` and no checkout.
+For Bitbucket Verify Committer, set both `GIT_USER_NAME` and `GIT_USER_EMAIL` to match the account used for push. These settings supply commit metadata. Authentication still uses `GIT_AUTH_TOKEN`. Empty values use the defaults independently. Repodex passes the identity directly to Git, overriding manual global identity settings for contributions.
+
+On `PUSH_REJECTED`, inspect the message for a recognized identity, permission, branch conflict or hook restriction. Raw remote output is withheld because it can contain credentials. For a generic rejection, check the remote branch and Bitbucket hook logs before retrying.
+
+1. Read the base branch and retain its full commit SHA. Use `commit_code_changes` (`POST /v1/code/commit`) only when authorized to **push immediately**. A single request creates one commit with a temporary index, the configured author and committer and no checkout.
 
 ```json
 {

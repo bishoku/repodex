@@ -30,6 +30,8 @@ pub struct Config {
     /// Optional separate base URL for Bitbucket DC REST API (defaults to `git_base_url`).
     pub bitbucket_api_base_url: Option<String>,
     pub git_url_template: String,
+    pub git_user_name: String,
+    pub git_user_email: String,
     pub git_auth_token: Option<String>,
     pub git_auth_scheme: GitAuthScheme,
     pub git_ssl_cainfo: Option<PathBuf>,
@@ -83,6 +85,8 @@ impl Default for Config {
             git_base_url: "https://bitbucket.example.com".to_string(),
             bitbucket_api_base_url: None,
             git_url_template: "{base_url}/scm/{project}/{repo}.git".to_string(),
+            git_user_name: "Repodex Agent".into(),
+            git_user_email: "repodex@localhost".into(),
             git_auth_token: None,
             git_auth_scheme: GitAuthScheme::Bearer,
             git_ssl_cainfo: None,
@@ -120,6 +124,23 @@ impl Config {
             non_empty_env("BITBUCKET_API_BASE_URL").map(|v| v.trim_end_matches('/').to_string());
         if let Some(v) = non_empty_env("GIT_URL_TEMPLATE") {
             cfg.git_url_template = v;
+        }
+        if let Some(name) = non_empty_env("GIT_USER_NAME") {
+            if name.contains(['<', '>']) || name.chars().any(char::is_control) {
+                return Err("Invalid GIT_USER_NAME. Use a plain display name.".into());
+            }
+            cfg.git_user_name = name;
+        }
+        if let Some(email) = non_empty_env("GIT_USER_EMAIL") {
+            if email.contains(['<', '>'])
+                || email.chars().any(|c| c.is_control() || c.is_whitespace())
+                || !email.split_once('@').is_some_and(|(local, domain)| {
+                    !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+                })
+            {
+                return Err("Invalid GIT_USER_EMAIL. Use a plain email address.".into());
+            }
+            cfg.git_user_email = email;
         }
         cfg.git_auth_token = non_empty_env("GIT_AUTH_TOKEN");
         if let Some(v) = non_empty_env("GIT_AUTH_SCHEME") {
