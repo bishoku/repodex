@@ -24,7 +24,7 @@ use crate::git::RepoManager;
 /// Shared application state injected into Axum handlers and the `rmcp` server.
 pub struct AppState {
     pub config: Arc<Config>,
-    pub(crate) spec: serde_json::Value,
+    pub(crate) spec: Arc<serde_json::Value>,
     pub repo_manager: Arc<RepoManager>,
     pub symbol_cache: Arc<SymbolCache>,
     pub bitbucket: Arc<BitbucketClient>,
@@ -32,9 +32,22 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(config: Config) -> crate::error::AppResult<Arc<Self>> {
+    pub fn new(mut config: Config) -> crate::error::AppResult<Arc<Self>> {
         crate::changes::validate_prefix(&config.code_contribution_branch_prefix)?;
-        let spec = openapi::configured(&config);
+        let spec = Arc::new(openapi::configured(&config));
+        if config.git_headers.is_some() {
+            config.git_auth_token = None;
+            let remote = config.build_remote_url("PROJECT", "repo");
+            for url in [remote.as_str(), config.bitbucket_rest_base_url()] {
+                if !reqwest::Url::parse(url).is_ok_and(|url| {
+                    matches!(url.scheme(), "http" | "https")
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                }) {
+                    return Err(crate::error::AppError::invalid_input("Header mode requires HTTP(S) Git and Bitbucket URLs without embedded credentials."));
+                }
+            }
+        }
         let config = Arc::new(config);
         let repo_manager = Arc::new(RepoManager::new(Arc::clone(&config))?);
         let symbol_cache = Arc::new(SymbolCache::new(config.symbol_cache_max_entries));

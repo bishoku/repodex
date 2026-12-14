@@ -83,15 +83,17 @@ type Tree = Arc<[TreeEntry]>;
 const TREE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Manages the bare-repository disk pool, lazy cloning, singleflight fetches, and LRU eviction.
+#[derive(Clone)]
 pub struct RepoManager {
+    access: Option<Arc<crate::bitbucket::BitbucketClient>>,
     config: Arc<Config>,
-    repos: DashMap<RepoKey, RepoMeta>,
+    repos: Arc<DashMap<RepoKey, RepoMeta>>,
     /// Per-repo read/write lock: readers take shared read lock; clone/evict take exclusive write lock.
-    repo_rw_locks: DashMap<RepoKey, Arc<RwLock<()>>>,
+    repo_rw_locks: Arc<DashMap<RepoKey, Arc<RwLock<()>>>>,
     /// Per-repo fetch mutex to coalesce concurrent clone/fetch calls for the same repository.
-    fetch_locks: DashMap<RepoKey, Arc<Mutex<()>>>,
+    fetch_locks: Arc<DashMap<RepoKey, Arc<Mutex<()>>>>,
     /// Serializes disk-budget checks and LRU evictions when introducing a new repository.
-    budget_lock: Mutex<()>,
+    budget_lock: Arc<Mutex<()>>,
     trees: Cache<TreeKey, Tree>,
     tree_locks: Cache<TreeKey, Arc<Mutex<()>>>,
 }
@@ -107,11 +109,12 @@ impl RepoManager {
         })?;
 
         let manager = Self {
+            access: None,
             config,
-            repos: DashMap::new(),
-            repo_rw_locks: DashMap::new(),
-            fetch_locks: DashMap::new(),
-            budget_lock: Mutex::new(()),
+            repos: Arc::new(DashMap::new()),
+            repo_rw_locks: Arc::new(DashMap::new()),
+            fetch_locks: Arc::new(DashMap::new()),
+            budget_lock: Arc::new(Mutex::new(())),
             trees: Cache::builder()
                 .max_capacity(TREE_BYTES)
                 .time_to_idle(Duration::from_secs(600))
@@ -128,6 +131,18 @@ impl RepoManager {
         };
         manager.scan_existing_repos();
         Ok(manager)
+    }
+
+    pub(crate) fn scoped(
+        &self,
+        config: Arc<Config>,
+        access: Arc<crate::bitbucket::BitbucketClient>,
+    ) -> Self {
+        Self {
+            config,
+            access: Some(access),
+            ..self.clone()
+        }
     }
 
     pub fn config(&self) -> &Config {
@@ -233,6 +248,16 @@ impl RepoManager {
         target.validate()?;
 
         let key = RepoKey::new(&target.project_key, &target.repo_slug);
+        // Authorize before consulting the disk pool, TTLs or a locally present SHA.
+        if self.config.git_headers.is_some() {
+            self.access
+                .as_ref()
+                .ok_or_else(|| AppError::Unauthorized {
+                    message: "Missing request credentials".into(),
+                })?
+                .require_read(&key)
+                .await?;
+        }
         let remote_url = self
             .config
             .build_remote_url(&target.project_key, &target.repo_slug);
@@ -563,6 +588,13 @@ impl RepoManager {
         let mut repos: Vec<CachedRepoStatus> = self
             .repos
             .iter()
+            .filter(|entry| {
+                self.config.git_headers.is_none()
+                    || self
+                        .access
+                        .as_ref()
+                        .is_some_and(|client| client.has_grant(entry.key()))
+            })
             .map(|entry| {
                 let key = entry.key();
                 let meta = entry.value();

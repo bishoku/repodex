@@ -30,6 +30,7 @@ pub struct Config {
     /// Optional separate base URL for Bitbucket DC REST API (defaults to `git_base_url`).
     pub bitbucket_api_base_url: Option<String>,
     pub git_url_template: String,
+    pub git_headers: Option<GitHeaders>,
     pub git_user_name: String,
     pub git_user_email: String,
     pub git_auth_token: Option<String>,
@@ -85,6 +86,7 @@ impl Default for Config {
             git_base_url: "https://bitbucket.example.com".to_string(),
             bitbucket_api_base_url: None,
             git_url_template: "{base_url}/scm/{project}/{repo}.git".to_string(),
+            git_headers: None,
             git_user_name: "Repodex Agent".into(),
             git_user_email: "repodex@localhost".into(),
             git_auth_token: None,
@@ -105,6 +107,23 @@ impl Default for Config {
 }
 
 impl Config {
+    pub(crate) fn set_identity(&mut self, name: String, email: String) -> Result<(), String> {
+        if name.is_empty() || name.contains(['<', '>']) || name.chars().any(char::is_control) {
+            return Err("Invalid GIT_USER_NAME. Use a plain display name.".into());
+        }
+        if email.contains(['<', '>'])
+            || email.chars().any(|c| c.is_control() || c.is_whitespace())
+            || !email.split_once('@').is_some_and(|(local, domain)| {
+                !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+            })
+        {
+            return Err("Invalid GIT_USER_EMAIL. Use a plain email address.".into());
+        }
+        self.git_user_name = name;
+        self.git_user_email = email;
+        Ok(())
+    }
+
     /// Load configuration from environment variables with sane defaults.
     pub fn from_env() -> Result<Self, String> {
         let mut cfg = Self::default();
@@ -125,24 +144,18 @@ impl Config {
         if let Some(v) = non_empty_env("GIT_URL_TEMPLATE") {
             cfg.git_url_template = v;
         }
-        if let Some(name) = non_empty_env("GIT_USER_NAME") {
-            if name.contains(['<', '>']) || name.chars().any(char::is_control) {
-                return Err("Invalid GIT_USER_NAME. Use a plain display name.".into());
-            }
-            cfg.git_user_name = name;
+        cfg.git_headers = GitHeaders::parse([
+            non_empty_env("GIT_AUTH_TOKEN_HEADER"),
+            non_empty_env("GIT_USER_NAME_HEADER"),
+            non_empty_env("GIT_USER_EMAIL_HEADER"),
+        ])?;
+        if cfg.git_headers.is_none() {
+            cfg.set_identity(
+                non_empty_env("GIT_USER_NAME").unwrap_or_else(|| cfg.git_user_name.clone()),
+                non_empty_env("GIT_USER_EMAIL").unwrap_or_else(|| cfg.git_user_email.clone()),
+            )?;
+            cfg.git_auth_token = non_empty_env("GIT_AUTH_TOKEN");
         }
-        if let Some(email) = non_empty_env("GIT_USER_EMAIL") {
-            if email.contains(['<', '>'])
-                || email.chars().any(|c| c.is_control() || c.is_whitespace())
-                || !email.split_once('@').is_some_and(|(local, domain)| {
-                    !local.is_empty() && !domain.is_empty() && !domain.contains('@')
-                })
-            {
-                return Err("Invalid GIT_USER_EMAIL. Use a plain email address.".into());
-            }
-            cfg.git_user_email = email;
-        }
-        cfg.git_auth_token = non_empty_env("GIT_AUTH_TOKEN");
         if let Some(v) = non_empty_env("GIT_AUTH_SCHEME") {
             cfg.git_auth_scheme = GitAuthScheme::parse(&v)?;
         }
@@ -222,4 +235,60 @@ fn non_empty_env(key: &str) -> Option<String> {
             Some(trimmed.to_string())
         }
     })
+}
+
+/// Validated once at startup. Order is token, author name, author email.
+#[derive(Clone, Debug)]
+pub struct GitHeaders(pub(crate) [axum::http::HeaderName; 3]);
+
+impl GitHeaders {
+    pub fn parse(values: [Option<String>; 3]) -> Result<Option<Self>, String> {
+        if values.iter().all(Option::is_none) {
+            return Ok(None);
+        }
+        let mut names = Vec::new();
+        for value in values {
+            let name = value
+                .ok_or("Configure all three Git credential headers together")?
+                .parse::<axum::http::HeaderName>()
+                .map_err(|_| "Invalid Git credential header name")?;
+            let key = name.as_str();
+            if names.contains(&name)
+                || key.len() > 128
+                || ["mcp-", "proxy-", "sec-", "x-forwarded-", "access-control-"]
+                    .iter()
+                    .any(|prefix| key.starts_with(prefix))
+                || matches!(
+                    key,
+                    "authorization"
+                        | "cookie"
+                        | "set-cookie"
+                        | "host"
+                        | "content-length"
+                        | "content-type"
+                        | "content-encoding"
+                        | "accept"
+                        | "accept-encoding"
+                        | "connection"
+                        | "transfer-encoding"
+                        | "upgrade"
+                        | "te"
+                        | "trailer"
+                        | "keep-alive"
+                        | "forwarded"
+                        | "origin"
+                        | "referer"
+                        | "last-event-id"
+                        | "user-agent"
+                        | "traceparent"
+                        | "tracestate"
+                        | "baggage"
+                )
+            {
+                return Err("Reserved or duplicate Git credential header name".into());
+            }
+            names.push(name);
+        }
+        Ok(Some(Self(names.try_into().unwrap())))
+    }
 }

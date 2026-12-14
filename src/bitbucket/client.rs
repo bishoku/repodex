@@ -1,8 +1,10 @@
+use crate::git::RepoKey;
+use axum::http::StatusCode;
+use moka::sync::Cache;
+use ring::{hmac, rand::SystemRandom};
 use std::sync::Arc;
 use std::time::Duration;
 
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION};
 use serde_json::{json, Value};
 
@@ -14,8 +16,33 @@ use crate::models::{
     PrComment, PrReviewer, ProjectSummary, PullRequestState, PullRequestSummary, RepositorySummary,
 };
 
+struct Grants {
+    secret: hmac::Key,
+    entries: Cache<([u8; 32], RepoKey), ()>,
+}
+impl Grants {
+    fn new(ttl: Duration) -> AppResult<Self> {
+        let secret =
+            hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new()).map_err(|_| {
+                AppError::Internal {
+                    message: "Failed to initialize permission cache".into(),
+                }
+            })?;
+        Ok(Self {
+            secret,
+            entries: Cache::builder()
+                .max_capacity(10_000)
+                .time_to_live(ttl)
+                .build(),
+        })
+    }
+}
+
 /// Bitbucket Data Center REST API 1.0 client with custom PEM CA (`GIT_SSL_CAINFO`) and PAT auth.
+#[derive(Clone)]
 pub struct BitbucketClient {
+    grants: Arc<Grants>,
+    principal: Option<[u8; 32]>,
     config: Arc<Config>,
     http: reqwest::Client,
 }
@@ -25,28 +52,14 @@ impl BitbucketClient {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
 
-        if let Some(ref token) = config.git_auth_token {
-            let auth_val = match config.git_auth_scheme {
-                GitAuthScheme::Bearer => format!("Bearer {token}"),
-                GitAuthScheme::Basic => {
-                    let encoded = if token.contains(':') {
-                        BASE64.encode(token.as_bytes())
-                    } else {
-                        BASE64.encode(format!(":{token}").as_bytes())
-                    };
-                    format!("Basic {encoded}")
-                }
-            };
-            if let Ok(hv) = HeaderValue::from_str(&auth_val) {
-                headers.insert(AUTHORIZATION, hv);
-            }
-        }
-
         let mut builder = reqwest::Client::builder()
             .default_headers(headers)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30));
 
+        if config.git_headers.is_some() {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
         if let Some(ref ca_path) = config.git_ssl_cainfo {
             let pem_bytes = std::fs::read(ca_path).map_err(|e| AppError::Internal {
                 message: format!(
@@ -71,7 +84,85 @@ impl BitbucketClient {
             message: format!("Failed to build Bitbucket HTTP client: {e}"),
         })?;
 
-        Ok(Self { config, http })
+        Ok(Self {
+            config,
+            http,
+            principal: None,
+            grants: Arc::new(Grants::new(Duration::from_secs(30))?),
+        })
+    }
+
+    pub(crate) fn scoped(&self, config: Arc<Config>) -> Self {
+        let principal = config.git_auth_token.as_ref().map(|pat| {
+            let tag = hmac::sign(&self.grants.secret, pat.as_bytes());
+            tag.as_ref().try_into().unwrap()
+        });
+        Self {
+            config,
+            principal,
+            ..self.clone()
+        }
+    }
+
+    fn request(&self, req: reqwest::RequestBuilder) -> AppResult<reqwest::RequestBuilder> {
+        match self.config.git_auth_token.as_deref() {
+            Some(token) => {
+                let value = match self.config.git_auth_scheme {
+                    GitAuthScheme::Bearer => format!("Bearer {token}"),
+                    GitAuthScheme::Basic => {
+                        format!("Basic {}", crate::git::ops::basic_credentials(token))
+                    }
+                };
+                let mut header =
+                    HeaderValue::from_str(&value).map_err(|_| AppError::Unauthorized {
+                        message: "Invalid Git credentials".into(),
+                    })?;
+                header.set_sensitive(true);
+                Ok(req.header(AUTHORIZATION, header))
+            }
+            None if self.config.git_headers.is_some() => Err(AppError::Unauthorized {
+                message: "Missing Git credentials".into(),
+            }),
+            None => Ok(req),
+        }
+    }
+
+    fn grant_key(&self, key: &RepoKey) -> AppResult<([u8; 32], RepoKey)> {
+        let principal = self.principal.ok_or_else(|| AppError::Unauthorized {
+            message: "Missing Git credentials".into(),
+        })?;
+        Ok((principal, key.clone()))
+    }
+
+    pub(crate) fn has_grant(&self, key: &RepoKey) -> bool {
+        self.grant_key(key)
+            .is_ok_and(|k| self.grants.entries.get(&k).is_some())
+    }
+
+    pub(crate) async fn require_read(&self, key: &RepoKey) -> AppResult<()> {
+        let grant = self.grant_key(key)?;
+        if self.grants.entries.get(&grant).is_some() {
+            return Ok(());
+        }
+        let url = self.rest_url(&format!(
+            "/projects/{}/repos/{}",
+            key.project_key, key.repo_slug
+        ))?;
+        let repo = self.send_get(&url, &[]).await?;
+        if !repo["slug"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(&key.repo_slug))
+            || !repo["project"]["key"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&key.project_key))
+        {
+            return Err(AppError::UpstreamGitError {
+                message: "Bitbucket did not confirm the requested repository.".into(),
+                suggestion: None,
+            });
+        }
+        self.grants.entries.insert(grant, ());
+        Ok(())
     }
 
     /// Returns true if the configured Bitbucket REST base URL is an HTTP/HTTPS endpoint.
@@ -95,28 +186,34 @@ impl BitbucketClient {
     }
 
     async fn send_get(&self, url: &str, query: &[(&str, String)]) -> AppResult<Value> {
-        let resp = self.http.get(url).query(query).send().await.map_err(|e| {
-            AppError::UpstreamGitError {
+        let resp = self
+            .request(self.http.get(url))?
+            .query(query)
+            .send()
+            .await
+            .map_err(|e| AppError::UpstreamGitError {
                 message: format!("Bitbucket REST request failed: {e}"),
                 suggestion: Some(
                     "Verify GIT_BASE_URL, network reachability, and GIT_SSL_CAINFO.".to_string(),
                 ),
-            }
-        })?;
-        parse_bitbucket_response(resp).await
+            })?;
+        parse_bitbucket_response(resp, self.config.git_headers.is_some()).await
     }
 
     async fn send_post(&self, url: &str, body: &Value) -> AppResult<Value> {
-        let resp = self.http.post(url).json(body).send().await.map_err(|e| {
-            AppError::UpstreamGitError {
+        let resp = self
+            .request(self.http.post(url))?
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| AppError::UpstreamGitError {
                 message: format!("Bitbucket REST POST request failed: {e}"),
                 suggestion: Some(
                     "Verify GIT_BASE_URL, GIT_AUTH_TOKEN write permissions, and GIT_SSL_CAINFO."
                         .to_string(),
                 ),
-            }
-        })?;
-        parse_bitbucket_response(resp).await
+            })?;
+        parse_bitbucket_response(resp, self.config.git_headers.is_some()).await
     }
 
     /// `GET /rest/api/1.0/projects`
@@ -528,12 +625,15 @@ impl BitbucketClient {
             &req.source_commit,
         )
         .await?;
-        let response = self.http.post(url).json(&body).send().await.map_err(|_| {
-            AppError::UpstreamGitError {
+        let response = self
+            .request(self.http.post(url))?
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| AppError::UpstreamGitError {
                 message: "PR creation outcome unknown.".into(),
                 suggestion: Some("Check list_pull_requests before retrying.".into()),
-            }
-        })?;
+            })?;
         if response.status() == reqwest::StatusCode::CONFLICT {
             let duplicate = response
                 .text()
@@ -550,7 +650,7 @@ impl BitbucketClient {
                 "Bitbucket reported a conflict. Check open PRs and branch tips.",
             ));
         }
-        let created = parse_bitbucket_response(response).await?;
+        let created = parse_bitbucket_response(response, self.config.git_headers.is_some()).await?;
         let pr_id = created["id"]
             .as_u64()
             .ok_or_else(|| AppError::UpstreamGitError {
@@ -616,8 +716,26 @@ impl BitbucketClient {
     }
 }
 
-async fn parse_bitbucket_response(resp: reqwest::Response) -> AppResult<Value> {
+async fn parse_bitbucket_response(resp: reqwest::Response, scoped: bool) -> AppResult<Value> {
     let status = resp.status();
+    if scoped && !status.is_success() {
+        return Err(match status {
+            StatusCode::UNAUTHORIZED => AppError::Unauthorized {
+                message: "Bitbucket rejected the request credentials.".into(),
+            },
+            StatusCode::FORBIDDEN => {
+                crate::changes::failure("BITBUCKET_FORBIDDEN", status, "Bitbucket denied access.")
+            }
+            StatusCode::NOT_FOUND => AppError::RepoNotFound {
+                message: "Bitbucket resource missing or inaccessible.".into(),
+                suggestion: None,
+            },
+            _ => AppError::UpstreamGitError {
+                message: format!("Bitbucket request failed (HTTP {status})."),
+                suggestion: None,
+            },
+        });
+    }
     let text = resp.text().await.unwrap_or_default();
     if status == reqwest::StatusCode::NOT_FOUND {
         return Err(AppError::RepoNotFound {
@@ -760,5 +878,32 @@ fn flatten_comment_tree(
         for reply in replies {
             flatten_comment_tree(reply, Some(id), path, line, out);
         }
+    }
+}
+
+#[cfg(test)]
+mod grant_tests {
+    use super::*;
+
+    #[test]
+    fn grants_expire_and_are_bound_to_both_repository_and_credential() {
+        let base = Config::default();
+        let mut client = BitbucketClient::new(Arc::new(base.clone())).unwrap();
+        client.grants = Arc::new(Grants::new(Duration::from_millis(100)).unwrap());
+        let user = |pat: &str| {
+            client.scoped(Arc::new(Config {
+                git_auth_token: Some(pat.into()),
+                ..base.clone()
+            }))
+        };
+        let a = user("token-a");
+        let key = RepoKey::new("P", "repo");
+        client.grants.entries.insert(a.grant_key(&key).unwrap(), ());
+        assert!(user("token-a").has_grant(&key));
+        assert!(!user("token-b").has_grant(&key));
+        assert!(!a.has_grant(&RepoKey::new("Q", "repo")));
+        assert!(!a.has_grant(&RepoKey::new("P", "other")));
+        std::thread::sleep(Duration::from_millis(130));
+        assert!(!a.has_grant(&key));
     }
 }
