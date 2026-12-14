@@ -12,7 +12,7 @@ Instead, report it privately via GitHub Security Advisories ("Report a vulnerabi
 
 ## Security Design Principles in `repodex`
 
-- **Zero persisted Git credentials:** `GIT_AUTH_TOKEN` is passed ephemerally via `git -c http.extraHeader=...` and is never written to `.git/config`, remote URLs, or logs.
+- **Zero persisted Git credentials:** Git credentials are passed via `git --config-env` and are never written to `.git/config`, remote URLs, or logs.
 - **Strict input validation:** `project_key`, `repo_slug`, `git_ref`, and file `path` parameters are strictly validated against path traversal and Git flag injection.
 - **Non-root container execution:** The official Docker image runs as unprivileged user `repodex` (UID `10001`).
 - **Optional API authentication:** Set `API_AUTH_TOKEN` to require `Authorization: Bearer <token>` on all routes except `/healthz`.

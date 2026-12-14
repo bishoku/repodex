@@ -53,6 +53,19 @@ pub(crate) fn build_network_git_cmd(config: &Config, remote_url: &str) -> Comman
         cmd.env("GIT_SSL_CAINFO", cainfo);
     }
 
+    if config.git_headers.is_some() {
+        cmd.env_remove("GIT_AUTH_TOKEN")
+            .env_remove("GIT_USER_NAME")
+            .env_remove("GIT_USER_EMAIL");
+        cmd.args([
+            "-c",
+            "credential.helper=",
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "http.extraHeader=",
+        ]);
+    }
     if config.is_http_remote(remote_url) {
         if let Some(ref token) = config.git_auth_token {
             let header_value = match config.git_auth_scheme {
@@ -61,15 +74,22 @@ pub(crate) fn build_network_git_cmd(config: &Config, remote_url: &str) -> Comman
                     format!("Authorization: Basic {}", basic_credentials(token))
                 }
             };
+            // Bind per-request credentials to the configured repository URL,
+            // even if an old cache contains an origin pointing elsewhere.
+            let key = if config.git_headers.is_some() {
+                format!("http.{remote_url}.extraHeader")
+            } else {
+                "http.extraHeader".into()
+            };
             cmd.env("REPODEX_GIT_HEADER", header_value)
-                .arg("--config-env=http.extraHeader=REPODEX_GIT_HEADER");
+                .arg(format!("--config-env={key}=REPODEX_GIT_HEADER"));
         }
     }
 
     cmd
 }
 
-fn basic_credentials(token: &str) -> String {
+pub(crate) fn basic_credentials(token: &str) -> String {
     if token.contains(':') {
         BASE64.encode(token)
     } else {
@@ -79,6 +99,9 @@ fn basic_credentials(token: &str) -> String {
 
 /// Redact any accidental Authorization header values from git stderr before logging or returning.
 fn sanitize_git_stderr(stderr: &str, config: &Config) -> String {
+    if config.git_headers.is_some() {
+        return "Upstream Git operation failed. Check request credentials and permissions.".into();
+    }
     let mut sanitized = stderr.trim().to_string();
     if let Some(ref token) = config.git_auth_token {
         if !token.is_empty() {

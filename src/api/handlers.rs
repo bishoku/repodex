@@ -12,7 +12,7 @@ use crate::analysis::dependencies::{matched_imports, Target};
 use crate::analysis::languages::SupportedLanguage;
 use crate::analysis::{search, ParsedFileIndex, SymbolCache};
 use crate::api::openapi::SCALAR_DOCS_HTML;
-use crate::api::AppState;
+use crate::api::{auth::ToolState, AppState};
 use crate::error::{AppError, AppResult, ErrorResponse};
 use crate::git::ops;
 use crate::models::{
@@ -68,7 +68,7 @@ pub async fn healthz(State(state): State<Arc<AppState>>) -> AppResult<Json<Healt
 
 /// Serve the OpenAPI 3.1 JSON specification.
 pub async fn openapi_json(State(state): State<Arc<AppState>>) -> impl axum::response::IntoResponse {
-    axum::response::IntoResponse::into_response(Json(&state.spec))
+    axum::response::IntoResponse::into_response(Json(state.spec.as_ref()))
 }
 
 /// Serve interactive API documentation UI powered by Scalar.
@@ -87,7 +87,7 @@ pub async fn docs_ui() -> Html<&'static str> {
         (status = 401, description = "Unauthorized.", body = ErrorResponse)
     )
 )]
-pub async fn get_status(State(state): State<Arc<AppState>>) -> AppResult<Json<StatusResponse>> {
+pub async fn get_status(ToolState(state): ToolState) -> AppResult<Json<StatusResponse>> {
     Ok(Json(state.repo_manager.status()))
 }
 
@@ -112,7 +112,7 @@ pub async fn get_status(State(state): State<Arc<AppState>>) -> AppResult<Json<St
     )
 )]
 pub async fn get_directory_tree(
-    State(state): State<Arc<AppState>>,
+    ToolState(state): ToolState,
     Json(req): Json<TreeRequest>,
 ) -> AppResult<Json<TreeResponse>> {
     Ok(Json(exec_directory_tree(&state, req).await?))
@@ -203,7 +203,7 @@ pub async fn exec_directory_tree(state: &AppState, req: TreeRequest) -> AppResul
     )
 )]
 pub async fn get_file_outline(
-    State(state): State<Arc<AppState>>,
+    ToolState(state): ToolState,
     Json(req): Json<OutlineRequest>,
 ) -> AppResult<Json<OutlineResponse>> {
     Ok(Json(exec_file_outline(&state, req).await?))
@@ -274,7 +274,7 @@ pub async fn exec_file_outline(
     )
 )]
 pub async fn read_code_segment(
-    State(state): State<Arc<AppState>>,
+    ToolState(state): ToolState,
     Json(req): Json<ReadRequest>,
 ) -> AppResult<Json<ReadResponse>> {
     Ok(Json(exec_read_code_segment(&state, req).await?))
@@ -340,7 +340,7 @@ pub async fn exec_read_code_segment(state: &AppState, req: ReadRequest) -> AppRe
     )
 )]
 pub async fn read_code_batch(
-    State(state): State<Arc<AppState>>,
+    ToolState(state): ToolState,
     Json(req): Json<ReadBatchRequest>,
 ) -> AppResult<Json<ReadBatchResponse>> {
     Ok(Json(exec_read_code_batch(&state, req).await?))
@@ -600,7 +600,7 @@ impl ScanEntry {
     )
 )]
 pub async fn search_symbols(
-    State(state): State<Arc<AppState>>,
+    ToolState(state): ToolState,
     Json(req): Json<SymbolSearchRequest>,
 ) -> AppResult<Json<SymbolSearchResponse>> {
     Ok(Json(exec_search_symbols(&state, req).await?))
@@ -736,7 +736,7 @@ pub async fn exec_search_symbols(
     )
 )]
 pub async fn find_code_usages(
-    State(state): State<Arc<AppState>>,
+    ToolState(state): ToolState,
     Json(req): Json<UsageSearchRequest>,
 ) -> AppResult<Json<UsageSearchResponse>> {
     Ok(Json(exec_find_code_usages(&state, req).await?))
@@ -903,7 +903,7 @@ pub async fn exec_find_code_usages(
     )
 )]
 pub async fn get_code_diff(
-    State(state): State<Arc<AppState>>,
+    ToolState(state): ToolState,
     Json(req): Json<DiffRequest>,
 ) -> AppResult<Json<DiffResponse>> {
     Ok(Json(exec_code_diff(&state, req).await?))
@@ -1147,7 +1147,7 @@ pub async fn exec_code_diff(state: &AppState, req: DiffRequest) -> AppResult<Dif
     )
 )]
 pub async fn get_code_history(
-    State(state): State<Arc<AppState>>,
+    ToolState(state): ToolState,
     Json(req): Json<HistoryRequest>,
 ) -> AppResult<Json<HistoryResponse>> {
     Ok(Json(exec_code_history(&state, req).await?))
@@ -1297,7 +1297,7 @@ pub async fn exec_code_history(
     )
 )]
 pub async fn find_file_dependents(
-    State(state): State<Arc<AppState>>,
+    ToolState(state): ToolState,
     Json(req): Json<DependentsRequest>,
 ) -> AppResult<Json<DependentsResponse>> {
     Ok(Json(exec_find_file_dependents(&state, req).await?))
@@ -1613,7 +1613,7 @@ fn parse_pr_shorthand(raw: &str) -> Option<u64> {
     )
 )]
 pub async fn list_projects(
-    State(state): State<Arc<AppState>>,
+    ToolState(state): ToolState,
     Json(req): Json<ListProjectsRequest>,
 ) -> AppResult<Json<ListProjectsResponse>> {
     Ok(Json(exec_list_projects(&state, req).await?))
@@ -1646,7 +1646,7 @@ pub async fn exec_list_projects(
     )
 )]
 pub async fn list_repositories(
-    State(state): State<Arc<AppState>>,
+    ToolState(state): ToolState,
     Json(req): Json<ListRepositoriesRequest>,
 ) -> AppResult<Json<ListRepositoriesResponse>> {
     Ok(Json(exec_list_repositories(&state, req).await?))
@@ -1688,7 +1688,7 @@ pub async fn exec_list_repositories(
     )
 )]
 pub async fn list_branches(
-    State(state): State<Arc<AppState>>,
+    ToolState(state): ToolState,
     Json(req): Json<ListBranchesRequest>,
 ) -> AppResult<Json<ListBranchesResponse>> {
     Ok(Json(exec_list_branches(&state, req).await?))
@@ -1729,7 +1729,7 @@ pub async fn exec_list_branches(
     )
 )]
 pub async fn list_pull_requests(
-    State(state): State<Arc<AppState>>,
+    ToolState(state): ToolState,
     Json(req): Json<ListPullRequestsRequest>,
 ) -> AppResult<Json<ListPullRequestsResponse>> {
     Ok(Json(exec_list_pull_requests(&state, req).await?))
@@ -1767,7 +1767,7 @@ pub async fn exec_list_pull_requests(
     )
 )]
 pub async fn get_pull_request(
-    State(state): State<Arc<AppState>>,
+    ToolState(state): ToolState,
     Json(req): Json<GetPullRequestRequest>,
 ) -> AppResult<Json<GetPullRequestResponse>> {
     Ok(Json(exec_get_pull_request(&state, req).await?))
@@ -1812,7 +1812,7 @@ pub async fn exec_get_pull_request(
     )
 )]
 pub async fn add_pull_request_comment(
-    State(state): State<Arc<AppState>>,
+    ToolState(state): ToolState,
     Json(req): Json<AddPrCommentRequest>,
 ) -> AppResult<Json<AddPrCommentResponse>> {
     Ok(Json(exec_add_pull_request_comment(&state, req).await?))

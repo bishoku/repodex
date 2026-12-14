@@ -82,7 +82,7 @@ const PLAYBOOK_MARKDOWN: &str = r#"# repodex Agent Playbook
 #[derive(Clone)]
 pub struct RepodexMcpServer {
     state: Arc<AppState>,
-    tool_router: ToolRouter<Self>,
+    tool_router: Arc<ToolRouter<Self>>,
 }
 
 impl RepodexMcpServer {
@@ -102,7 +102,7 @@ impl RepodexMcpServer {
 
     pub fn new(state: Arc<AppState>) -> Self {
         Self {
-            tool_router: Self::contract_router(&state.spec),
+            tool_router: Arc::new(Self::contract_router(&state.spec)),
             state,
         }
     }
@@ -415,6 +415,30 @@ impl RepodexMcpServer {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for RepodexMcpServer {
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, McpError> {
+        use rmcp::handler::server::tool::ToolCallContext;
+        let mut scoped;
+        let server = if self.state.config.git_headers.is_some() {
+            let parts = context.extensions.get::<axum::http::request::Parts>();
+            let state = match self.state.for_tool(parts.map(|p| &p.headers)) {
+                Ok(state) => state,
+                Err(error) => return to_tool_result::<()>(Err(error)).map(Into::into),
+            };
+            scoped = self.clone();
+            scoped.state = state;
+            &scoped
+        } else {
+            self
+        };
+        self.tool_router
+            .call(ToolCallContext::new(server, request, context))
+            .await
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(
             ServerCapabilities::builder()

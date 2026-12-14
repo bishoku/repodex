@@ -1,10 +1,9 @@
+use super::auth::ToolState;
 use crate::{
     changes::{self, *},
     error::{AppResult, ErrorResponse},
-    AppState,
 };
-use axum::{extract::State, Json};
-use std::sync::Arc;
+use axum::Json;
 
 /// Commit and push one atomic set of text edits. No compilation or tests.
 ///
@@ -19,7 +18,7 @@ request_body=CommitChangesRequest,responses(
 (status=413,description="File too large",body=ErrorResponse),
 (status=502,description="Upstream error",body=ErrorResponse)))]
 pub async fn commit_code_changes(
-    State(state): State<Arc<AppState>>,
+    ToolState(state): ToolState,
     Json(req): Json<CommitChangesRequest>,
 ) -> AppResult<Json<CommitChangesResponse>> {
     changes::commit(&state, req).await.map(Json)
@@ -37,7 +36,7 @@ request_body=CreatePullRequestRequest,responses(
 (status=409,description="Conflicting PR or stale branch",body=ErrorResponse),
 (status=502,description="Bitbucket error",body=ErrorResponse)))]
 pub async fn create_pull_request(
-    State(state): State<Arc<AppState>>,
+    ToolState(state): ToolState,
     Json(req): Json<CreatePullRequestRequest>,
 ) -> AppResult<Json<CreatePullRequestResponse>> {
     state.bitbucket.create_pull_request(req).await.map(Json)

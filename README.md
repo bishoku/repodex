@@ -84,7 +84,7 @@ docker run --rm -p 8080:8080 \
   -e GIT_BASE_URL="https://git.example.com" \
   -e GIT_AUTH_TOKEN="your-pat-token" \
   -v repodex_data:/data \
-  docker.io/bishoku/repodex:v1.1.1
+  docker.io/bishoku/repodex:v1.2.0
 ```
 
 ### Docker Compose
@@ -132,6 +132,9 @@ curl http://localhost:8080/openapi.json
 | `REPODEX_PORT` | `8080` | HTTP listen port |
 | `GIT_BASE_URL` | `https://bitbucket.example.com` | Upstream Git host base URL |
 | `GIT_URL_TEMPLATE` | `{base_url}/scm/{project}/{repo}.git` | Clone URL template (`{base_url}`, `{project}`, `{repo}`) |
+| `GIT_AUTH_TOKEN_HEADER` | *(empty)* | Header carrying the caller's Bitbucket credential |
+| `GIT_USER_NAME_HEADER` | *(empty)* | Header carrying the Git display name |
+| `GIT_USER_EMAIL_HEADER` | *(empty)* | Header carrying the Git email |
 | `GIT_AUTH_TOKEN` | *(empty)* | Optional PAT token passed via `Authorization` header |
 | `GIT_USER_NAME` | `Repodex Agent` | Display name for both commit author and committer |
 | `GIT_USER_EMAIL` | `repodex@localhost` | Email for both commit author and committer |
@@ -152,13 +155,51 @@ curl http://localhost:8080/openapi.json
 
 ---
 
+## Per-request Bitbucket credentials
+
+Leave all three header settings empty to keep using deployment credentials. Set all three to distinct, non-reserved HTTP header names to enable header mode. Invalid or partial configuration prevents startup.
+
+```dotenv
+GIT_AUTH_TOKEN_HEADER=X-Bitbucket-Token
+GIT_USER_NAME_HEADER=X-Bitbucket-User-Name
+GIT_USER_EMAIL_HEADER=X-Bitbucket-User-Email
+```
+
+Clients must send each configured header exactly once on every REST operation under `/v1` (including status) and each MCP `tools/call`, including reads. Discovery, initialization, docs and health checks do not need Git credentials. The existing Repodex `Authorization: Bearer …` check remains independent. Header names and secrets never become tool arguments.
+
+```http
+POST /v1/code/tree HTTP/1.1
+Authorization: Bearer <repodex-access-token>
+X-Bitbucket-Token: <user-pat>
+X-Bitbucket-User-Name: Example Developer
+X-Bitbucket-User-Email: developer@example.org
+Content-Type: application/json
+
+{"project_key":"PAY","repo_slug":"gateway","git_ref":"main"}
+```
+
+Use the raw PAT for `GIT_AUTH_SCHEME=bearer`. For `basic`, send `username:PAT` in the token header, as with the existing environment credential. The name and email supply Git author and committer metadata. Repodex does not verify that they belong to the token holder. Use trusted gateway identity injection or a Bitbucket committer check if this matters. Missing or invalid headers return HTTP 401 on REST and a structured tool error on MCP. There is no fallback to `GIT_AUTH_TOKEN`, `GIT_USER_NAME` or `GIT_USER_EMAIL`.
+
+### Access checks and caching
+
+- Use matching Git and Bitbucket Data Center REST endpoints for the same installation. Use HTTPS without embedded credentials or redirects. Use a separate cache directory per upstream installation.
+- Before opening shared repository data, including a local SHA, Repodex checks [repository read access](https://developer.atlassian.com/server/bitbucket/rest/v818/api-group-project/) with the caller's credentials. Only successful checks are cached. Keys combine a process-local HMAC of the credential with project and repository.
+- The in-memory grant cache holds up to 10,000 entries for 30 seconds. Read revocations can take up to 30 seconds to affect cached access. Git synchronization has its own TTL. Push, PR and comment requests always use the current credentials.
+- In header mode `/v1/status` reports only cached repositories with a current positive grant for this token on this replica. Counts and usage reflect that subset. A first status request may return an empty list.
+
+### Trust boundary
+
+Restrict upstream access to trusted clients, mask the three headers in proxy logs and traces, and keep credentials out of prompts. Map the three headers as required per invocation in vMCP. A caller-supplied header mapping does not verify identity.
+
+Native MCP header mode is a private transport extension outside the [MCP OAuth authorization profile](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization#token-handling). For deployments requiring that profile, keep downstream PATs out of MCP requests. Have a trusted gateway obtain separate credentials and inject them on the REST hop. Never forward the MCP authorization token as the Git credential.
+
 ## Optional code contribution
 
 Version 1.1 hides disabled tools from MCP discovery, OpenAPI and Scalar. Refresh gateway discovery after changing settings and restarting. There are 14 read tools by default, 15 with comments only, 16 with code contribution only and 17 with both. Existing enabled operations retain their contracts. Direct requests to disabled write endpoints with well-formed bodies return 403.
 
 Enable `ENABLE_CODE_CONTRIBUTION=true` only for trusted callers. Configure API authentication and restrict the Git and Bitbucket account to the intended repositories and permissions. The branch prefix is the only branch restriction. Callers share the namespace and can append to each other's branches. This covers all text paths, including CI configuration. A push can trigger upstream CI. Repodex itself never compiles or runs repository code.
 
-For Bitbucket Verify Committer, set both `GIT_USER_NAME` and `GIT_USER_EMAIL` to match the account used for push. These settings supply commit metadata. Authentication still uses `GIT_AUTH_TOKEN`. Empty values use the defaults independently. Repodex passes the identity directly to Git, overriding manual global identity settings for contributions.
+In environment mode, for Bitbucket Verify Committer, set both `GIT_USER_NAME` and `GIT_USER_EMAIL` to match the account used for push. These settings supply commit metadata. Authentication still uses `GIT_AUTH_TOKEN`. Empty values use the defaults independently. Repodex passes the identity directly to Git, overriding manual global identity settings for contributions.
 
 On `PUSH_REJECTED`, inspect the message for a recognized identity, permission, branch conflict or hook restriction. Raw remote output is withheld because it can contain credentials. For a generic rejection, check the remote branch and Bitbucket hook logs before retrying.
 
