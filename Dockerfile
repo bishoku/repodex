@@ -26,7 +26,8 @@ RUN useradd --uid 10001 --create-home --shell /usr/sbin/nologin repodex \
 
 COPY --from=builder /build/target/release/repodex /usr/local/bin/repodex
 
-ENV REPODEX_HOST=0.0.0.0 \
+ENV HOME=/tmp/repodex-home \
+    REPODEX_HOST=0.0.0.0 \
     REPODEX_PORT=8080 \
     DATA_DIR=/data/repos \
     LOG_FORMAT=json

@@ -2313,6 +2313,10 @@ async fn contributions_are_atomic_and_guard_branch_tips() {
     assert_eq!(post(create).await.2["error_code"], "BRANCH_ALREADY_EXISTS");
     let first = run_git(&repo, &["rev-parse", "repodex/test"]);
     assert_eq!(res["commit_sha"], first);
+    assert_eq!(
+        run_git(&repo, &["log", "-1", "--format=%an|%ae|%cn|%ce", &first]),
+        "Repodex Agent|repodex@localhost|Repodex Agent|repodex@localhost"
+    );
     let append = json!({"project_key":"PAY","repo_slug":"gateway","mode":"append_commit","base_commit":first,"branch_name":"repodex/test","commit_message":"cover overload","changes":[
         {"operation":"replace_symbol","path":"Pay.java","symbol_name":"Pay.run(String)","content":"int run(String x) { return x.length(); }"},
         {"operation":"append_member","path":"Pay.java","symbol_name":"Pay","content":"void test() {}"},
@@ -2412,4 +2416,46 @@ async fn contribution_preserves_modes_and_rejects_symlinks_and_gitlinks() {
     let (status, _, result) = send_json(&app, "POST", "/v1/code/commit", Some(body), None).await;
     assert_eq!(status, StatusCode::OK, "{result}");
     assert!(run_git(&repo, &["ls-tree", "repodex/test", "README.md"]).starts_with("100755"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_hook_checks_configured_identity_and_hides_sensitive_output() {
+    use std::os::unix::fs::PermissionsExt;
+    let upstream = TempDir::new().unwrap();
+    let repo = create_simple_upstream_repo(upstream.path(), "PAY", "gateway", "example");
+    let hook = repo.join("hooks/pre-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook,r#"#!/bin/sh
+read old new ref
+if [ "$(git log -1 --format='%an|%ae|%cn|%ce' "$new")" != "Example Bot|bot@example.org|Example Bot|bot@example.org" ]; then
+  echo "Verify Committer rejected the update. private-hook-detail" >&2
+  exit 1
+fi
+"#).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let body = json!({"project_key":"PAY","repo_slug":"gateway","mode":"create_branch","base_branch":"main","base_commit":run_git(&repo,&["rev-parse","main"]),"branch_name":"repodex/identity","commit_message":"add tests","changes":[{"operation":"create_file","path":"A.txt","content":"example"}]});
+    for configured in [false, true] {
+        let data = TempDir::new().unwrap();
+        let mut cfg = test_config(upstream.path(), data.path());
+        cfg.enable_code_contribution = true;
+        if configured {
+            cfg.git_user_name = "Example Bot".into();
+            cfg.git_user_email = "bot@example.org".into();
+        }
+        let app = build_router(AppState::new(cfg).unwrap());
+        let (status, _, res) =
+            send_json(&app, "POST", "/v1/code/commit", Some(body.clone()), None).await;
+        if configured {
+            assert_eq!(status, StatusCode::OK, "{res}");
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT, "{res}");
+            assert_eq!(res["error_code"], "PUSH_REJECTED");
+            assert!(
+                res["message"].as_str().unwrap().contains("GIT_USER_EMAIL"),
+                "{res}"
+            );
+            assert!(!res.to_string().contains("private-hook-detail"));
+        }
+    }
 }

@@ -10,6 +10,14 @@ use repodex::{build_router, AppState, Config};
 async fn main() {
     init_tracing();
 
+    // An emptyDir mounted at /tmp hides directories created at image build time.
+    if std::env::var("HOME").as_deref() == Ok("/tmp/repodex-home") {
+        if let Err(err) = prepare_home(std::path::Path::new("/tmp/repodex-home")) {
+            error!(error = %err, "Cannot initialize Git home");
+            std::process::exit(1);
+        }
+    }
+
     let config = match Config::from_env() {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -64,6 +72,24 @@ async fn main() {
     }
 }
 
+fn prepare_home(path: &std::path::Path) -> std::io::Result<()> {
+    let mut dir = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dir.mode(0o700);
+    }
+    match dir.create(path) {
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AlreadyExists
+                && path.symlink_metadata()?.is_dir() =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("repodex=info,tower_http=info"));
@@ -97,4 +123,39 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
     info!("Shutdown signal received, stopping server gracefully");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writable_git_home_survives_container_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("repodex-home");
+        prepare_home(&home).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("HOME", &home)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["config", "--global", "user.name", "Example Bot"])
+            .status
+            .success());
+        prepare_home(&home).unwrap();
+        assert_eq!(
+            git(&["config", "--global", "user.name"]).stdout,
+            b"Example Bot\n"
+        );
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link");
+            std::os::unix::fs::symlink(&home, &link).unwrap();
+            assert!(prepare_home(&link).is_err());
+        }
+    }
 }
