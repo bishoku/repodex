@@ -202,6 +202,7 @@ pub fn document() -> &'static Value {
                     prop["pattern"] = json!("^[0-9a-fA-F]{40}$");
                 }
             }
+            visit_schema(schema, &normalize_union);
         }
         doc
     });
@@ -251,4 +252,56 @@ pub(crate) fn configured(cfg: &crate::Config) -> Value {
         }
     }
     spec
+}
+
+// Visit schema positions only. Examples and defaults may contain arbitrary JSON.
+pub(super) fn visit_schema(
+    schema: &mut Value,
+    visit: &impl Fn(&mut serde_json::Map<String, Value>),
+) {
+    let Some(obj) = schema.as_object_mut() else {
+        return;
+    };
+    visit(obj);
+    if let Some(props) = obj.get_mut("properties").and_then(|v| v.as_object_mut()) {
+        for property in props.values_mut() {
+            visit_schema(property, visit);
+        }
+    }
+    for key in ["items", "if", "then", "else", "not", "additionalProperties"] {
+        if let Some(child) = obj.get_mut(key) {
+            visit_schema(child, visit);
+        }
+    }
+    for key in ["oneOf", "anyOf", "allOf", "prefixItems"] {
+        if let Some(children) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
+            for child in children {
+                visit_schema(child, visit);
+            }
+        }
+    }
+}
+
+// REST-to-MCP gateways copy property schemas from OpenAPI. Normalize at
+// document creation so both discovery paths expose the same unions.
+fn normalize_union(obj: &mut serde_json::Map<String, Value>) {
+    // Kuadrant 1.0 rejects type arrays, even though 2020-12 permits them.
+    if obj.get("type").is_some_and(|t| t.is_array()) {
+        let types = obj.remove("type").unwrap();
+        let alternatives: Vec<_> = types
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| json!({"type": t}))
+            .collect();
+        if obj.contains_key("anyOf") {
+            obj.entry("allOf")
+                .or_insert(json!([]))
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"anyOf": alternatives}));
+        } else {
+            obj.insert("anyOf".into(), serde_json::Value::Array(alternatives));
+        }
+    }
 }
