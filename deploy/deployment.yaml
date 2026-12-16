@@ -29,8 +29,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: repodex
-          # Pin to a specific release tag in production (e.g. bishoku/repodex:v1.2.0)
-          image: docker.io/bishoku/repodex:v1.2.0
+          # Pin to a specific release tag in production (e.g. bishoku/repodex:v1.2.1)
+          image: docker.io/bishoku/repodex:v1.2.1
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

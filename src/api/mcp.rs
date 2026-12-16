@@ -696,56 +696,18 @@ impl RepodexMcpServer {
 // The OpenAPI component graph is acyclic (covered by the OpenAPI integration
 // test). Inline it so even clients without a reference resolver can use it.
 fn inline_schema(doc: &serde_json::Value, schema: &mut serde_json::Value) {
-    use serde_json::json;
-    let Some(obj) = schema.as_object_mut() else {
-        return;
-    };
-    if let Some(reference) = obj.remove("$ref") {
-        let pointer = reference.as_str().unwrap().strip_prefix('#').unwrap();
-        let mut component = doc
-            .pointer(pointer)
-            .expect("unknown component")
-            .as_object()
-            .unwrap()
-            .clone();
-        // Preserve property descriptions and defaults alongside a reference.
-        component.append(obj);
-        *obj = component;
-    }
-    // Kuadrant 1.0 rejects type arrays, even though 2020-12 permits them.
-    if obj.get("type").is_some_and(|t| t.is_array()) {
-        let types = obj.remove("type").unwrap();
-        let alternatives: Vec<_> = types
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| json!({"type": t}))
-            .collect();
-        if obj.contains_key("anyOf") {
-            obj.entry("allOf")
-                .or_insert(json!([]))
-                .as_array_mut()
+    super::openapi::visit_schema(schema, &|obj| {
+        if let Some(reference) = obj.remove("$ref") {
+            let pointer = reference.as_str().unwrap().strip_prefix('#').unwrap();
+            let mut component = doc
+                .pointer(pointer)
+                .expect("unknown component")
+                .as_object()
                 .unwrap()
-                .push(json!({"anyOf": alternatives}));
-        } else {
-            obj.insert("anyOf".into(), serde_json::Value::Array(alternatives));
+                .clone();
+            // Preserve property descriptions and defaults alongside a reference.
+            component.append(obj);
+            *obj = component;
         }
-    }
-    if let Some(props) = obj.get_mut("properties").and_then(|v| v.as_object_mut()) {
-        for property in props.values_mut() {
-            inline_schema(doc, property);
-        }
-    }
-    for key in ["items", "if", "then", "else", "not", "additionalProperties"] {
-        if let Some(child) = obj.get_mut(key) {
-            inline_schema(doc, child);
-        }
-    }
-    for key in ["oneOf", "anyOf", "allOf"] {
-        if let Some(children) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
-            for child in children {
-                inline_schema(doc, child);
-            }
-        }
-    }
+    });
 }

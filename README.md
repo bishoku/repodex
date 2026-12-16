@@ -84,7 +84,7 @@ docker run --rm -p 8080:8080 \
   -e GIT_BASE_URL="https://git.example.com" \
   -e GIT_AUTH_TOKEN="your-pat-token" \
   -v repodex_data:/data \
-  docker.io/bishoku/repodex:v1.2.0
+  docker.io/bishoku/repodex:v1.2.1
 ```
 
 ### Docker Compose
@@ -351,7 +351,7 @@ Java enum constants and Rust enum variants use `constant`, Java record component
 ### 8. Native Stateless MCP Endpoint (`POST /mcp` — Protocol `2026-07-28`)
 Every tool advertises a self-contained `inputSchema` and `outputSchema` derived from the corresponding OpenAPI 3.1 operation. The output describes successful `structuredContent`. Check `isError` before decoding the result. Domain errors use the shared REST error body.
 
-Nullable MCP fields use `anyOf` for compatibility with Kuadrant MCP Gateway 1.0.x. Omission and explicit `null` remain supported for nullable fields. After upgrading repodex, refresh gateway discovery to pick up the new definitions.
+OpenAPI and MCP schemas use `anyOf` for nullable type unions so REST imports also work with Kuadrant MCP Gateway 1.0.x. Re-import previously saved REST operations to update their schemas. Omission and explicit `null` remain supported for nullable fields. After upgrading repodex, refresh gateway discovery to pick up the new definitions.
 
 Connect any MCP Streamable HTTP client directly to `http://localhost:8080/mcp` (strictly stateless; no session IDs required):
 ```bash

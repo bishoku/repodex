@@ -2130,19 +2130,20 @@ async fn rest_and_mcp_contracts() {
     let tools = list["result"]["tools"].as_array().expect("tools/list");
     assert_eq!(tools.len(), 17);
 
-    fn check_schema(node: &Value) {
+    fn check_schema(node: &Value, allow_refs: bool) {
         match node {
             Value::Object(map) => {
-                assert!(!map.contains_key("$ref"));
+                assert!(allow_refs || !map.contains_key("$ref"));
                 if let Some(kind) = map.get("type") {
                     assert!(kind.is_string(), "Kuadrant requires a scalar type: {node}");
                 }
-                map.values().for_each(check_schema);
+                map.values().for_each(|item| check_schema(item, allow_refs));
             }
-            Value::Array(items) => items.iter().for_each(check_schema),
+            Value::Array(items) => items.iter().for_each(|item| check_schema(item, allow_refs)),
             _ => {}
         }
     }
+    check_schema(&spec["components"]["schemas"], true);
     let file = "src/main/java/com/example/PaymentService.java";
     let mut cases = json!({});
     let mut paths: Vec<_> = spec["paths"].as_object().unwrap().iter().collect();
@@ -2161,7 +2162,7 @@ async fn rest_and_mcp_contracts() {
         }
         for key in ["inputSchema", "outputSchema"] {
             assert_eq!(tool[key]["type"], "object");
-            check_schema(&tool[key]);
+            check_schema(&tool[key], false);
         }
         let mut args = match name {
             "commit_code_changes" => {
