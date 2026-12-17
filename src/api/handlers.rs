@@ -97,7 +97,7 @@ pub async fn get_status(ToolState(state): ToolState) -> AppResult<Json<StatusRes
 
 /// List file paths in a Git repository at a given ref without checking out a working tree.
 ///
-/// Scope large repositories with path_prefix and glob. Narrow the scope if truncated.
+/// Scope large repositories with path_prefix and glob. Narrow the scope if truncated. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
 #[utoipa::path(
     post,
     path = "/v1/code/tree",
@@ -187,7 +187,7 @@ pub async fn exec_directory_tree(state: &AppState, req: TreeRequest) -> AppResul
 
 /// Extract a token-saving Tree-sitter AST outline of a file (imports and symbol hierarchy with bodies stripped).
 ///
-/// Use before reading unfamiliar files. Choose exact line ranges for ambiguous Java overloads.
+/// Use before reading unfamiliar files. Choose exact line ranges for ambiguous Java overloads. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
 #[utoipa::path(
     post,
     path = "/v1/code/outline",
@@ -258,7 +258,7 @@ pub async fn exec_file_outline(
 
 /// Read a targeted code segment from a file by AST `symbol_name` or 1-based line range (max 400 lines).
 ///
-/// symbol_name takes precedence over lines. Use Class.method(String) for Java overloads. Continue long reads by line without symbol_name.
+/// symbol_name takes precedence over lines. Use Class.method(String) for Java overloads. Continue long reads by line without symbol_name. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
 #[utoipa::path(
     post,
     path = "/v1/code/read",
@@ -325,7 +325,7 @@ pub async fn exec_read_code_segment(state: &AppState, req: ReadRequest) -> AppRe
 
 /// Read up to 20 files, AST symbols, or line ranges in a single batched HTTP round-trip.
 ///
-/// Group reads at one git_ref. Check each item’s ok and error. Use signatures for Java overloads or omit symbol_name and pass line ranges. Each read is capped at 400 lines.
+/// Group reads at one git_ref. Check each item’s ok and error. Use signatures for Java overloads or omit symbol_name and pass line ranges. Each read is capped at 400 lines. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
 #[utoipa::path(
     post,
     path = "/v1/code/read_batch",
@@ -585,7 +585,7 @@ impl ScanEntry {
 
 /// Search AST symbol definitions across all supported source files in the repository, ignoring comments and strings.
 ///
-/// Use exact for known names, substring for discovery. For Java overloads, reuse the returned line range or specify parameter types. Narrow truncated results with kinds or path_glob.
+/// Use exact for known names, substring for discovery. For Java overloads, reuse the returned line range or specify parameter types. Narrow truncated results with kinds or path_glob. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
 #[utoipa::path(
     post,
     path = "/v1/code/symbols",
@@ -721,7 +721,7 @@ pub async fn exec_search_symbols(
 
 /// Find references/usages of an identifier or regex across the repository with `git grep` pre-filtering and Tree-sitter AST scope filtering.
 ///
-/// Prefer literal queries. Use all for text, config and comments, code_only for code, call_sites_only for supported AST calls. Hits are candidate lines, not resolved references. Narrow truncated results with path_glob.
+/// Prefer literal queries. Use all for text, config and comments, code_only for code, call_sites_only for supported AST calls. Hits are candidate lines, not resolved references. Narrow truncated results with path_glob. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
 #[utoipa::path(
     post,
     path = "/v1/code/usages",
@@ -888,7 +888,7 @@ pub async fn exec_find_code_usages(
 
 /// Compare two Git refs (`base_ref` vs `head_ref`) and enrich every diff hunk with affected AST symbols.
 ///
-/// For Bitbucket PRs set head_ref to pr:42 and omit base_ref. Start large reviews with include_patch=false. Read deletions at base_commit using old_path when present, additions at head_commit. Narrow truncated diffs with path_glob.
+/// For Bitbucket PRs set head_ref to pr:42 and omit base_ref. Start large reviews with include_patch=false. Pin git_ref to head_commit for additions or base_commit for deletions (use old_path if present). Narrow truncated diffs with path_glob, passing both returned SHAs as base_ref and head_ref. A head SHA alone compares against its parent.
 #[utoipa::path(
     post,
     path = "/v1/code/diff",
@@ -1132,7 +1132,7 @@ pub async fn exec_code_diff(state: &AppState, req: DiffRequest) -> AppResult<Dif
 
 /// Inspect commit history for a repository, specific file, or exact AST symbol span (`git log -L`).
 ///
-/// Pass path with symbol_name. Specify parameter types for overloaded Java methods.
+/// Pass path with symbol_name. Specify parameter types for overloaded Java methods. For PR-only history use git_ref=from_commit and base_ref=to_commit. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
 #[utoipa::path(
     post,
     path = "/v1/code/history",
@@ -1282,7 +1282,7 @@ pub async fn exec_code_history(
 
 /// Find files whose import/use statements reference a target file, module, or symbol.
 ///
-/// Import matching is heuristic. Pass path for module context or query for token search. Verify candidates and use find_code_usages for implicit references.
+/// Import matching is heuristic. Pass path for module context or query for token search. Verify candidates and use find_code_usages for implicit references. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
 #[utoipa::path(
     post,
     path = "/v1/code/dependents",
@@ -1674,6 +1674,8 @@ pub async fn exec_list_repositories(
 }
 
 /// List branches of a Bitbucket repository without cloning it to disk.
+///
+/// Use the selected branch’s latest_commit SHA as git_ref for consistent reads.
 #[utoipa::path(
     post,
     path = "/v1/scm/branches",
@@ -1752,7 +1754,7 @@ pub async fn exec_list_pull_requests(
 
 /// Fetch pull request metadata (title, description, source/target refs, reviewers) and optional filtered review comments.
 ///
-/// Compare from_commit with the diff head_commit before reviewing. Comments may be incomplete at comments_limit.
+/// Compare from_commit with the diff head_commit before reviewing. If they match, pin git_ref to that SHA for source reads. Otherwise refresh the PR and diff. Comments may be incomplete at comments_limit.
 #[utoipa::path(
     post,
     path = "/v1/pr/get",

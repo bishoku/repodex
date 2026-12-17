@@ -1,0 +1,4499 @@
+{
+  "components": {
+    "schemas": {
+      "AddPrCommentRequest": {
+        "description": "Request payload for `POST /v1/pr/comment` to post a general, reply, or inline comment on a PR.\nRequires `ENABLE_WRITE_TOOLS=true` on the server.",
+        "if": {
+          "properties": {
+            "line": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "line"
+          ]
+        },
+        "properties": {
+          "line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional 1-based line number (requires `path`) for an inline diff comment.",
+            "example": 20,
+            "minimum": 1
+          },
+          "line_type": {
+            "$ref": "#/components/schemas/CommentLineType",
+            "default": "ADDED",
+            "description": "Line side for inline diff comments (`ADDED`, `REMOVED`, or `CONTEXT`; default: `ADDED`)."
+          },
+          "parent_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional parent comment ID to post this comment as a reply in an existing thread.",
+            "format": "int64",
+            "minimum": 0
+          },
+          "path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional repository-relative file path to attach an inline diff comment.",
+            "example": "src/main/java/com/example/PaymentService.java",
+            "pattern": "\\S"
+          },
+          "pr_id": {
+            "description": "Numeric pull request ID.",
+            "example": 42,
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "project_key": {
+            "description": "Upstream project key (e.g. `\"PAY\"`).",
+            "example": "PAY",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          },
+          "repo_slug": {
+            "description": "Repository slug (e.g. `\"payment-gateway\"`).",
+            "example": "payment-gateway",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          },
+          "text": {
+            "description": "Markdown comment body to post.",
+            "example": "Consider validating that `amount` is non-null before calling `signum()`.",
+            "pattern": "\\S",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_key",
+          "repo_slug",
+          "pr_id",
+          "text"
+        ],
+        "then": {
+          "properties": {
+            "path": {
+              "pattern": "\\S",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ]
+        },
+        "type": "object"
+      },
+      "AddPrCommentResponse": {
+        "description": "Response payload for `POST /v1/pr/comment`.",
+        "properties": {
+          "id": {
+            "description": "Newly created comment ID on Bitbucket Data Center.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Line number if attached as an inline comment.",
+            "minimum": 0
+          },
+          "path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "File path if attached as an inline comment."
+          },
+          "text": {
+            "description": "Posted comment text.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "text"
+        ],
+        "type": "object"
+      },
+      "BranchSummary": {
+        "description": "Compact branch entry.",
+        "properties": {
+          "is_default": {
+            "description": "True if this is the repository's default branch.",
+            "type": "boolean"
+          },
+          "latest_commit": {
+            "description": "Latest 40-character commit SHA on this branch.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Short branch display name (e.g. `\"main\"`, `\"feature/v2\"`).",
+            "example": "main",
+            "type": "string"
+          },
+          "ref_id": {
+            "description": "Full Git ref ID (e.g. `\"refs/heads/main\"`).",
+            "example": "refs/heads/main",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "ref_id",
+          "latest_commit",
+          "is_default"
+        ],
+        "type": "object"
+      },
+      "CachedRepoStatus": {
+        "description": "Disk cache entry summary for a single cached bare repository.",
+        "properties": {
+          "disk_usage_bytes": {
+            "description": "Total disk usage of the bare repository directory in bytes.",
+            "example": 14820352,
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "evictable": {
+            "description": "True if the repository has been idle for at least `idle_eviction_seconds` and can be evicted.",
+            "example": false,
+            "type": "boolean"
+          },
+          "last_accessed_at": {
+            "description": "UTC timestamp when the repository was last accessed by any code endpoint.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "project_key": {
+            "description": "Upstream project key.",
+            "example": "PAY",
+            "type": "string"
+          },
+          "repo_slug": {
+            "description": "Repository slug.",
+            "example": "payment-gateway",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_key",
+          "repo_slug",
+          "disk_usage_bytes",
+          "last_accessed_at",
+          "evictable"
+        ],
+        "type": "object"
+      },
+      "CommentLineType": {
+        "description": "Line type for inline Bitbucket PR comments.",
+        "enum": [
+          "ADDED",
+          "REMOVED",
+          "CONTEXT"
+        ],
+        "type": "string"
+      },
+      "CommitChangesRequest": {
+        "additionalProperties": false,
+        "else": {
+          "properties": {
+            "base_branch": {
+              "type": "null"
+            }
+          }
+        },
+        "if": {
+          "properties": {
+            "mode": {
+              "const": "create_branch"
+            }
+          }
+        },
+        "properties": {
+          "base_branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Required for create_branch only. Use the short branch name."
+          },
+          "base_commit": {
+            "description": "Expected branch HEAD, full 40-character SHA.",
+            "pattern": "^[0-9a-fA-F]{40}$",
+            "type": "string"
+          },
+          "branch_name": {
+            "description": "Short branch name including the configured prefix.",
+            "maxLength": 200,
+            "type": "string"
+          },
+          "changes": {
+            "description": "At most 20 distinct files and 512 KiB of edit payload.",
+            "items": {
+              "$ref": "#/components/schemas/FileChange"
+            },
+            "maxItems": 50,
+            "minItems": 1,
+            "type": "array"
+          },
+          "commit_message": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/CommitMode"
+          },
+          "project_key": {
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          },
+          "repo_slug": {
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_key",
+          "repo_slug",
+          "mode",
+          "base_commit",
+          "branch_name",
+          "commit_message",
+          "changes"
+        ],
+        "then": {
+          "properties": {
+            "base_branch": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "base_branch"
+          ]
+        },
+        "type": "object"
+      },
+      "CommitChangesResponse": {
+        "properties": {
+          "base_commit": {
+            "pattern": "^[0-9a-fA-F]{40}$",
+            "type": "string"
+          },
+          "branch_name": {
+            "type": "string"
+          },
+          "commit_sha": {
+            "pattern": "^[0-9a-fA-F]{40}$",
+            "type": "string"
+          },
+          "files_changed": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pushed": {
+            "type": "boolean"
+          },
+          "syntax_checked": {
+            "description": "Files checked with Tree-sitter or JSON parsing. No compilation or tests.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "branch_name",
+          "base_commit",
+          "commit_sha",
+          "pushed",
+          "files_changed",
+          "syntax_checked"
+        ],
+        "type": "object"
+      },
+      "CommitHistoryEntry": {
+        "description": "A single commit entry returned by `POST /v1/code/history`.",
+        "properties": {
+          "author_email": {
+            "description": "Commit author email.",
+            "type": "string"
+          },
+          "author_name": {
+            "description": "Commit author name.",
+            "type": "string"
+          },
+          "authored_at": {
+            "description": "Author timestamp in ISO-8601 format.",
+            "type": "string"
+          },
+          "body": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional commit body (omitted when empty)."
+          },
+          "commit_sha": {
+            "description": "Full 40-character commit SHA.",
+            "pattern": "^[0-9a-fA-F]{40}$",
+            "type": "string"
+          },
+          "short_sha": {
+            "description": "Short 7-character commit SHA.",
+            "type": "string"
+          },
+          "subject": {
+            "description": "First line of the commit message.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "commit_sha",
+          "short_sha",
+          "author_name",
+          "author_email",
+          "authored_at",
+          "subject"
+        ],
+        "type": "object"
+      },
+      "CommitMode": {
+        "enum": [
+          "create_branch",
+          "append_commit"
+        ],
+        "type": "string"
+      },
+      "CreatePullRequestRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Maximum 16 KiB."
+          },
+          "project_key": {
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          },
+          "repo_slug": {
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          },
+          "reviewers": {
+            "anyOf": [
+              {
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Bitbucket usernames.",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source_branch": {
+            "description": "Existing prefixed branch in the same repository.",
+            "type": "string"
+          },
+          "source_commit": {
+            "pattern": "^[0-9a-fA-F]{40}$",
+            "type": "string"
+          },
+          "target_branch": {
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 250,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_key",
+          "repo_slug",
+          "source_branch",
+          "source_commit",
+          "target_branch",
+          "title"
+        ],
+        "type": "object"
+      },
+      "CreatePullRequestResponse": {
+        "properties": {
+          "pr_id": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_branch": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "target_branch": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "pr_id",
+          "state",
+          "title",
+          "source_branch",
+          "target_branch"
+        ],
+        "type": "object"
+      },
+      "DependentFile": {
+        "description": "A single dependent file whose import/use statements reference the target.",
+        "properties": {
+          "matched_imports": {
+            "description": "The specific import/use statements in this file that matched the target.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "path": {
+            "description": "Repository-relative path of the importing file.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "matched_imports"
+        ],
+        "type": "object"
+      },
+      "DependentsRequest": {
+        "anyOf": [
+          {
+            "properties": {
+              "path": {
+                "pattern": "\\S",
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ]
+          },
+          {
+            "properties": {
+              "query": {
+                "pattern": "\\S",
+                "type": "string"
+              }
+            },
+            "required": [
+              "query"
+            ]
+          }
+        ],
+        "description": "Request payload for `POST /v1/code/dependents` to find files importing a target file, module, or symbol.",
+        "properties": {
+          "git_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional Git ref (branch, tag, 40-char commit SHA, full ref, or Bitbucket PR shorthand `\"pr:123\"`).",
+            "example": "main",
+            "maxLength": 256,
+            "pattern": "\\S"
+          },
+          "limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": 50,
+            "description": "Maximum number of dependent files to return (default: `50`, max: `200`).",
+            "example": 50,
+            "maximum": 200,
+            "minimum": 1
+          },
+          "path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional repository-relative path of the target file whose dependents you want to find.\n`repodex` derives module/stem/top-level symbol tokens from this file automatically.",
+            "example": "src/main/java/com/example/PaymentService.java"
+          },
+          "path_glob": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional glob pattern to restrict candidate dependent files (e.g. `\"**/*.java\"`)."
+          },
+          "project_key": {
+            "description": "Upstream project key or namespace (e.g. `\"PAY\"`).",
+            "example": "PAY",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          },
+          "query": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional explicit module/package/symbol import substring to match (e.g. `\"com.example.PaymentService\"` or `\"./http\"`).\nAt least one of `path` or `query` must be provided.",
+            "example": "PaymentService"
+          },
+          "repo_slug": {
+            "description": "Repository slug (e.g. `\"payment-gateway\"`).",
+            "example": "payment-gateway",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_key",
+          "repo_slug"
+        ],
+        "type": "object"
+      },
+      "DependentsResponse": {
+        "description": "Response payload for `POST /v1/code/dependents`.",
+        "properties": {
+          "dependents": {
+            "description": "Files importing the target file/module/symbol.",
+            "items": {
+              "$ref": "#/components/schemas/DependentFile"
+            },
+            "type": "array"
+          },
+          "matched_tokens": {
+            "description": "Import tokens used to match dependent files.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "resolved_commit": {
+            "description": "Resolved 40-character Git commit SHA.",
+            "pattern": "^[0-9a-fA-F]{40}$",
+            "type": "string"
+          },
+          "total_dependents": {
+            "description": "Total number of dependent files found before applying `limit`.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "description": "True if more dependents existed than were returned due to `limit`.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "resolved_commit",
+          "matched_tokens",
+          "total_dependents",
+          "truncated",
+          "dependents"
+        ],
+        "type": "object"
+      },
+      "DiffFileEntry": {
+        "description": "Diff summary and hunks for a single changed file.",
+        "properties": {
+          "additions": {
+            "description": "Number of added lines in this file.",
+            "example": 14,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "affected_symbols": {
+            "description": "Deduplicated list of qualified AST symbols touched across all hunks in this file.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "deletions": {
+            "description": "Number of deleted lines in this file.",
+            "example": 3,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "hunks": {
+            "description": "Structured diff hunks for this file.",
+            "items": {
+              "$ref": "#/components/schemas/DiffHunk"
+            },
+            "type": "array"
+          },
+          "old_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Previous path when the file was renamed."
+          },
+          "path": {
+            "description": "Repository-relative file path (in head, or base if deleted).",
+            "example": "src/main/java/com/example/PaymentService.java",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/DiffFileStatus",
+            "description": "File change status."
+          }
+        },
+        "required": [
+          "path",
+          "status",
+          "additions",
+          "deletions",
+          "hunks"
+        ],
+        "type": "object"
+      },
+      "DiffFileStatus": {
+        "description": "Change status for a file in a Git diff.",
+        "enum": [
+          "added",
+          "modified",
+          "deleted",
+          "renamed"
+        ],
+        "type": "string"
+      },
+      "DiffHunk": {
+        "description": "A single unified diff hunk enriched with Tree-sitter affected symbols.",
+        "properties": {
+          "affected_symbols": {
+            "description": "Qualified AST symbol names overlapping this hunk's changed line range.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "header": {
+            "description": "Raw hunk header line (`@@ -a,b +c,d @@ ...`).",
+            "type": "string"
+          },
+          "new_lines": {
+            "description": "Number of lines in the head revision covered by this hunk.",
+            "example": 11,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "new_start": {
+            "description": "1-based start line in the head revision.",
+            "example": 18,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "old_lines": {
+            "description": "Number of lines in the base revision covered by this hunk.",
+            "example": 6,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "old_start": {
+            "description": "1-based start line in the base revision.",
+            "example": 18,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "patch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Unified diff lines for this hunk (omitted when `include_patch` is `false`)."
+          }
+        },
+        "required": [
+          "old_start",
+          "old_lines",
+          "new_start",
+          "new_lines",
+          "header"
+        ],
+        "type": "object"
+      },
+      "DiffRequest": {
+        "description": "Request payload for `POST /v1/code/diff` to compare two refs with AST-aware affected symbols.",
+        "properties": {
+          "base_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional base Git ref (branch, tag, or commit SHA).\nOmit when `head_ref` is a PR shorthand (`\"pr:42\"`) — the PR target branch is auto-resolved via Bitbucket DC REST API and diffed using merge-base.\nOmit when `head_ref` is a 40-char commit SHA — automatically diffs against its parent commit (`<sha>^`).",
+            "example": "main"
+          },
+          "context_lines": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": 3,
+            "description": "Number of unified diff context lines per hunk (default: `3`, max: `10`).",
+            "example": 3,
+            "maximum": 10,
+            "minimum": 0
+          },
+          "head_ref": {
+            "description": "Head Git ref to compare against `base_ref` (e.g. `\"feature/v2\"`, `\"pr:42\"`, or 40-char SHA).",
+            "example": "pr:42",
+            "maxLength": 256,
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "include_patch": {
+            "default": true,
+            "description": "Whether to include raw unified diff patch text per hunk (default: `true`).\nSet to `false` for a compact structural summary of changed files and affected symbols.",
+            "example": true,
+            "type": "boolean"
+          },
+          "limit_files": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": 50,
+            "description": "Maximum number of changed files to return (default: `50`, max: `200`).",
+            "example": 50,
+            "maximum": 200,
+            "minimum": 1
+          },
+          "path_glob": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional glob pattern restricting which changed files are returned (e.g. `\"**/*.java\"`).",
+            "example": "**/*.java"
+          },
+          "project_key": {
+            "description": "Upstream project key or namespace (e.g. `\"PAY\"`).",
+            "example": "PAY",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          },
+          "repo_slug": {
+            "description": "Repository slug (e.g. `\"payment-gateway\"`).",
+            "example": "payment-gateway",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_key",
+          "repo_slug",
+          "head_ref"
+        ],
+        "type": "object"
+      },
+      "DiffResponse": {
+        "description": "Response payload for `POST /v1/code/diff`.",
+        "properties": {
+          "base_commit": {
+            "description": "Resolved 40-character commit SHA for `base_ref`.",
+            "pattern": "^[0-9a-fA-F]{40}$",
+            "type": "string"
+          },
+          "files": {
+            "description": "Changed files with AST-enriched hunks.",
+            "items": {
+              "$ref": "#/components/schemas/DiffFileEntry"
+            },
+            "type": "array"
+          },
+          "head_commit": {
+            "description": "Resolved 40-character commit SHA for `head_ref`.",
+            "pattern": "^[0-9a-fA-F]{40}$",
+            "type": "string"
+          },
+          "total_additions": {
+            "description": "Total added lines across returned files.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_deletions": {
+            "description": "Total deleted lines across returned files.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_files": {
+            "description": "Total number of changed files matching filters before `limit_files`.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "description": "True if more changed files existed than were returned due to `limit_files`.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "base_commit",
+          "head_commit",
+          "total_files",
+          "truncated",
+          "total_additions",
+          "total_deletions",
+          "files"
+        ],
+        "type": "object"
+      },
+      "EditOperation": {
+        "enum": [
+          "create_file",
+          "replace_text",
+          "replace_lines",
+          "replace_symbol",
+          "append_member"
+        ],
+        "type": "string"
+      },
+      "ErrorResponse": {
+        "description": "Structured API error response returned by all `repodex` endpoints.",
+        "properties": {
+          "error_code": {
+            "description": "Machine-readable error code for programmatic handling by AI agents and clients.",
+            "example": "SYMBOL_NOT_FOUND",
+            "type": "string"
+          },
+          "message": {
+            "description": "Clear human- and LLM-readable explanation of what went wrong.",
+            "example": "Symbol 'OrderService.creatOrder' was not found in 'src/OrderService.java'.",
+            "type": "string"
+          },
+          "retry_after_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Number of seconds the caller should wait before retrying (populated on 503 DISK_BUDGET_EXHAUSTED).",
+            "example": 142,
+            "format": "int64",
+            "minimum": 0
+          },
+          "suggestion": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional actionable hint, such as closest matching symbol names, file paths, or retry guidance.",
+            "example": "Did you mean: OrderService.createOrder, OrderService.cancelOrder?"
+          }
+        },
+        "required": [
+          "error_code",
+          "message"
+        ],
+        "type": "object"
+      },
+      "FileChange": {
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "properties": {
+              "content": {
+                "type": "string"
+              },
+              "operation": {
+                "const": "create_file"
+              }
+            },
+            "required": [
+              "content"
+            ]
+          },
+          {
+            "properties": {
+              "new_text": {
+                "type": "string"
+              },
+              "old_text": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "operation": {
+                "const": "replace_text"
+              }
+            },
+            "required": [
+              "old_text",
+              "new_text"
+            ]
+          },
+          {
+            "properties": {
+              "content": {
+                "type": "string"
+              },
+              "end_line": {
+                "type": "integer"
+              },
+              "operation": {
+                "const": "replace_lines"
+              },
+              "start_line": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "content",
+              "start_line",
+              "end_line"
+            ]
+          },
+          {
+            "properties": {
+              "content": {
+                "type": "string"
+              },
+              "operation": {
+                "enum": [
+                  "replace_symbol",
+                  "append_member"
+                ]
+              },
+              "symbol_name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "content",
+              "symbol_name"
+            ]
+          }
+        ],
+        "properties": {
+          "content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Required except for replace_text. For Java provide a complete declaration."
+          },
+          "end_line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "minimum": 1
+          },
+          "new_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Replacement text, possibly empty."
+          },
+          "old_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Exact unique text to replace."
+          },
+          "operation": {
+            "$ref": "#/components/schemas/EditOperation"
+          },
+          "path": {
+            "description": "Repository-relative UTF-8 text file. No symlinks or submodules.",
+            "type": "string"
+          },
+          "start_line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "One-based inclusive, in the original file.",
+            "minimum": 1
+          },
+          "symbol_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Exact Java name, e.g. Pay or Pay.save(String)."
+          }
+        },
+        "required": [
+          "operation",
+          "path"
+        ],
+        "type": "object"
+      },
+      "GetPullRequestRequest": {
+        "description": "Request payload for `POST /v1/pr/get` to fetch PR metadata and (optionally) filtered review comments.",
+        "properties": {
+          "comments_limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": 30,
+            "description": "Maximum number of review comments to include when `include_comments` is `true` (default: `30`, max: `100`).",
+            "example": 30,
+            "maximum": 100,
+            "minimum": 1
+          },
+          "include_comments": {
+            "default": true,
+            "description": "Include filtered review comments and reviewer decisions (default: `true`).\nNoisy `RESCOPED`/`OPENED` events are stripped automatically to save agent tokens.",
+            "example": true,
+            "type": "boolean"
+          },
+          "pr_id": {
+            "description": "Numeric pull request ID.",
+            "example": 42,
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "project_key": {
+            "description": "Upstream project key (e.g. `\"PAY\"`).",
+            "example": "PAY",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          },
+          "repo_slug": {
+            "description": "Repository slug (e.g. `\"payment-gateway\"`).",
+            "example": "payment-gateway",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_key",
+          "repo_slug",
+          "pr_id"
+        ],
+        "type": "object"
+      },
+      "GetPullRequestResponse": {
+        "description": "Detailed, token-optimized pull request metadata and optional review comments.",
+        "properties": {
+          "author": {
+            "description": "Author display name.",
+            "type": "string"
+          },
+          "comments": {
+            "description": "Filtered review comments (populated when `include_comments` is `true`).",
+            "items": {
+              "$ref": "#/components/schemas/PrComment"
+            },
+            "type": "array"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional pull request description."
+          },
+          "from_branch": {
+            "description": "Source branch name.",
+            "type": "string"
+          },
+          "from_commit": {
+            "description": "Source latest 40-char commit SHA.",
+            "type": "string"
+          },
+          "id": {
+            "description": "Numeric pull request ID.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reviewers": {
+            "description": "Reviewers and their approval status.",
+            "items": {
+              "$ref": "#/components/schemas/PrReviewer"
+            },
+            "type": "array"
+          },
+          "state": {
+            "description": "Pull request state (`OPEN`, `MERGED`, `DECLINED`).",
+            "type": "string"
+          },
+          "title": {
+            "description": "Pull request title.",
+            "type": "string"
+          },
+          "to_branch": {
+            "description": "Target branch name.",
+            "type": "string"
+          },
+          "to_commit": {
+            "description": "Target latest 40-char commit SHA.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "state",
+          "author",
+          "from_branch",
+          "from_commit",
+          "to_branch",
+          "to_commit",
+          "reviewers"
+        ],
+        "type": "object"
+      },
+      "HealthResponse": {
+        "description": "Liveness and readiness response from `GET /healthz`.",
+        "properties": {
+          "git_version": {
+            "description": "Detected system `git --version` string.",
+            "example": "git version 2.47.0",
+            "type": "string"
+          },
+          "status": {
+            "description": "Service status (`\"ok\"` when healthy).",
+            "example": "ok",
+            "type": "string"
+          },
+          "uptime_seconds": {
+            "description": "Seconds elapsed since the server started.",
+            "example": 3600,
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "version": {
+            "description": "`repodex` crate version.",
+            "example": "0.1.0",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "version",
+          "git_version",
+          "uptime_seconds"
+        ],
+        "type": "object"
+      },
+      "HistoryRequest": {
+        "description": "Request payload for `POST /v1/code/history` to inspect commit history for a repo, file, or AST symbol.",
+        "if": {
+          "properties": {
+            "symbol_name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "symbol_name"
+          ]
+        },
+        "properties": {
+          "base_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional base ref to restrict history to commits reachable from `git_ref` but not `base_ref` (`base_ref..git_ref`).\nWhen `git_ref` is `\"pr:<id>\"` and `base_ref` is omitted, the PR target branch is auto-resolved via Bitbucket API so only the PR's own commits are returned.",
+            "example": "main"
+          },
+          "git_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional Git ref (branch, tag, 40-char commit SHA, full ref, or Bitbucket PR shorthand `\"pr:123\"`).",
+            "example": "main",
+            "maxLength": 256,
+            "pattern": "\\S"
+          },
+          "limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": 10,
+            "description": "Maximum number of commits to return (default: `10`, max: `50`).",
+            "example": 10,
+            "maximum": 50,
+            "minimum": 1
+          },
+          "path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional repository-relative file path to scope commit history.",
+            "example": "src/main/java/com/example/PaymentService.java",
+            "pattern": "\\S"
+          },
+          "project_key": {
+            "description": "Upstream project key or namespace (e.g. `\"PAY\"`).",
+            "example": "PAY",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          },
+          "repo_slug": {
+            "description": "Repository slug (e.g. `\"payment-gateway\"`).",
+            "example": "payment-gateway",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          },
+          "symbol_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional AST symbol name (requires `path`). Traces the commit history of the exact line span\nof that symbol using `git log -L`.",
+            "example": "PaymentService.charge",
+            "pattern": "\\S"
+          }
+        },
+        "required": [
+          "project_key",
+          "repo_slug"
+        ],
+        "then": {
+          "properties": {
+            "path": {
+              "pattern": "\\S",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ]
+        },
+        "type": "object"
+      },
+      "HistoryResponse": {
+        "description": "Response payload for `POST /v1/code/history`.",
+        "properties": {
+          "commits": {
+            "description": "Commit history entries in reverse chronological order.",
+            "items": {
+              "$ref": "#/components/schemas/CommitHistoryEntry"
+            },
+            "type": "array"
+          },
+          "path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "File path scoped to, if provided."
+          },
+          "resolved_commit": {
+            "description": "Resolved 40-character Git commit SHA at which history starts.",
+            "pattern": "^[0-9a-fA-F]{40}$",
+            "type": "string"
+          },
+          "symbol_matched": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Qualified symbol name matched when `symbol_name` was provided."
+          }
+        },
+        "required": [
+          "resolved_commit",
+          "commits"
+        ],
+        "type": "object"
+      },
+      "ListBranchesRequest": {
+        "description": "Request payload for `POST /v1/scm/branches` to list branches without cloning the repository.",
+        "properties": {
+          "filter": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional branch name filter substring (e.g. `\"feature/\"`).",
+            "example": "feature/"
+          },
+          "limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": 30,
+            "description": "Maximum number of branches to return (default: `30`, max: `100`).",
+            "example": 30,
+            "maximum": 100,
+            "minimum": 1
+          },
+          "project_key": {
+            "description": "Upstream project key (e.g. `\"PAY\"`).",
+            "example": "PAY",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          },
+          "repo_slug": {
+            "description": "Repository slug (e.g. `\"payment-gateway\"`).",
+            "example": "payment-gateway",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_key",
+          "repo_slug"
+        ],
+        "type": "object"
+      },
+      "ListBranchesResponse": {
+        "description": "Response payload for `POST /v1/scm/branches`.",
+        "properties": {
+          "branches": {
+            "description": "Matching branches.",
+            "items": {
+              "$ref": "#/components/schemas/BranchSummary"
+            },
+            "type": "array"
+          },
+          "count": {
+            "description": "Number of branches returned.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "description": "True if more branches exist upstream beyond `limit`.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "count",
+          "truncated",
+          "branches"
+        ],
+        "type": "object"
+      },
+      "ListProjectsRequest": {
+        "description": "Request payload for `POST /v1/scm/projects` to list accessible Bitbucket projects.",
+        "properties": {
+          "limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": 25,
+            "description": "Maximum number of projects to return (default: `25`, max: `100`).",
+            "example": 25,
+            "maximum": 100,
+            "minimum": 1
+          },
+          "name_filter": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional case-insensitive name/key filter substring.",
+            "example": "PAY"
+          }
+        },
+        "type": "object"
+      },
+      "ListProjectsResponse": {
+        "description": "Response payload for `POST /v1/scm/projects`.",
+        "properties": {
+          "count": {
+            "description": "Number of projects returned.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "projects": {
+            "description": "Matching projects.",
+            "items": {
+              "$ref": "#/components/schemas/ProjectSummary"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "description": "True if more projects exist upstream beyond `limit`.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "count",
+          "truncated",
+          "projects"
+        ],
+        "type": "object"
+      },
+      "ListPullRequestsRequest": {
+        "description": "Request payload for `POST /v1/pr/list` to list pull requests for a repository.",
+        "properties": {
+          "limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": 20,
+            "description": "Maximum number of pull requests to return (default: `20`, max: `100`).",
+            "example": 20,
+            "maximum": 100,
+            "minimum": 1
+          },
+          "project_key": {
+            "description": "Upstream project key (e.g. `\"PAY\"`).",
+            "example": "PAY",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          },
+          "repo_slug": {
+            "description": "Repository slug (e.g. `\"payment-gateway\"`).",
+            "example": "payment-gateway",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/PullRequestState",
+            "default": "OPEN",
+            "description": "Pull request state filter (`OPEN`, `MERGED`, `DECLINED`, or `ALL`; default: `OPEN`)."
+          }
+        },
+        "required": [
+          "project_key",
+          "repo_slug"
+        ],
+        "type": "object"
+      },
+      "ListPullRequestsResponse": {
+        "description": "Response payload for `POST /v1/pr/list`.",
+        "properties": {
+          "count": {
+            "description": "Number of pull requests returned.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pull_requests": {
+            "description": "Matching pull requests.",
+            "items": {
+              "$ref": "#/components/schemas/PullRequestSummary"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "description": "True if more pull requests exist upstream beyond `limit`.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "count",
+          "truncated",
+          "pull_requests"
+        ],
+        "type": "object"
+      },
+      "ListRepositoriesRequest": {
+        "description": "Request payload for `POST /v1/scm/repos` to list repositories in a project (or across all projects).",
+        "properties": {
+          "limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": 25,
+            "description": "Maximum number of repositories to return (default: `25`, max: `100`).",
+            "example": 25,
+            "maximum": 100,
+            "minimum": 1
+          },
+          "name_filter": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional repository name/slug filter substring.",
+            "example": "payment"
+          },
+          "project_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional project key to scope repository listing (e.g. `\"PAY\"`). When omitted, searches across all accessible projects.",
+            "example": "PAY",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$"
+          }
+        },
+        "type": "object"
+      },
+      "ListRepositoriesResponse": {
+        "description": "Response payload for `POST /v1/scm/repos`.",
+        "properties": {
+          "count": {
+            "description": "Number of repositories returned.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repositories": {
+            "description": "Matching repositories.",
+            "items": {
+              "$ref": "#/components/schemas/RepositorySummary"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "description": "True if more repositories exist upstream beyond `limit`.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "count",
+          "truncated",
+          "repositories"
+        ],
+        "type": "object"
+      },
+      "MatchMode": {
+        "description": "Matching strategy for symbol search queries.",
+        "enum": [
+          "exact",
+          "prefix",
+          "substring"
+        ],
+        "type": "string"
+      },
+      "OutlineMember": {
+        "description": "A non-recursive member symbol (method, field, constant, or nested inner member) inside an `OutlineSymbol`.",
+        "properties": {
+          "annotations": {
+            "description": "Annotations, attributes, or decorators attached to this symbol.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "doc_comment": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Leading documentation comment or docstring, if present."
+          },
+          "end_line": {
+            "description": "1-based inclusive end line in the source file.",
+            "example": 58,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SymbolKind",
+            "description": "Structural symbol kind."
+          },
+          "name": {
+            "description": "Unqualified symbol name (e.g. `\"createOrder\"`).",
+            "example": "createOrder",
+            "type": "string"
+          },
+          "qualified_name": {
+            "description": "Fully qualified symbol name within the file (e.g. `\"OrderService.createOrder\"`).",
+            "example": "OrderService.createOrder",
+            "type": "string"
+          },
+          "signature": {
+            "description": "Compact declaration signature without the implementation body.",
+            "example": "public Order createOrder(OrderRequest req)",
+            "type": "string"
+          },
+          "start_line": {
+            "description": "1-based inclusive start line in the source file.",
+            "example": 24,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "qualified_name",
+          "kind",
+          "signature",
+          "start_line",
+          "end_line"
+        ],
+        "type": "object"
+      },
+      "OutlineRequest": {
+        "description": "Request payload for `POST /v1/code/outline` to extract a token-saving AST outline of a file.",
+        "properties": {
+          "git_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional Git ref (branch, tag, 40-char commit SHA, full ref, or Bitbucket PR shorthand `\"pr:123\"`).",
+            "example": "main",
+            "maxLength": 256,
+            "pattern": "\\S"
+          },
+          "path": {
+            "description": "Repository-relative path to the source file (e.g. `\"src/services/OrderService.java\"`).",
+            "example": "src/services/OrderService.java",
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "project_key": {
+            "description": "Upstream project key or namespace (e.g. `\"PAY\"`).",
+            "example": "PAY",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          },
+          "repo_slug": {
+            "description": "Repository slug (e.g. `\"payment-gateway\"`).",
+            "example": "payment-gateway",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_key",
+          "repo_slug",
+          "path"
+        ],
+        "type": "object"
+      },
+      "OutlineResponse": {
+        "description": "Response payload for `POST /v1/code/outline`.",
+        "properties": {
+          "imports": {
+            "description": "Top-level import/use/package statements found in the file.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "language": {
+            "description": "Detected language identifier (e.g. `\"java\"`, `\"go\"`, `\"rust\"`, `\"typescript\"`, `\"tsx\"`, `\"javascript\"`, `\"python\"`, or `\"text\"`).",
+            "example": "java",
+            "type": "string"
+          },
+          "path": {
+            "description": "Repository-relative file path.",
+            "example": "src/services/OrderService.java",
+            "type": "string"
+          },
+          "resolved_commit": {
+            "description": "Resolved 40-character Git commit SHA.",
+            "example": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+            "pattern": "^[0-9a-fA-F]{40}$",
+            "type": "string"
+          },
+          "symbols": {
+            "description": "AST symbols declared in the file (acyclic 2-level hierarchy).",
+            "items": {
+              "$ref": "#/components/schemas/OutlineSymbol"
+            },
+            "type": "array"
+          },
+          "total_lines": {
+            "description": "Total number of lines in the file.",
+            "example": 184,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "resolved_commit",
+          "path",
+          "language",
+          "total_lines",
+          "imports",
+          "symbols"
+        ],
+        "type": "object"
+      },
+      "OutlineSymbol": {
+        "description": "Top-level AST symbol declaration returned by `POST /v1/code/outline` (non-recursive OpenAPI schema).",
+        "properties": {
+          "annotations": {
+            "description": "Annotations, attributes, or decorators attached to this symbol.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "children": {
+            "description": "Member symbols (methods, fields, constants, and flattened inner members) declared inside this symbol.",
+            "items": {
+              "$ref": "#/components/schemas/OutlineMember"
+            },
+            "type": "array"
+          },
+          "doc_comment": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Leading documentation comment or docstring, if present."
+          },
+          "end_line": {
+            "description": "1-based inclusive end line in the source file.",
+            "example": 120,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SymbolKind",
+            "description": "Structural symbol kind."
+          },
+          "name": {
+            "description": "Unqualified symbol name (e.g. `\"OrderService\"`).",
+            "example": "OrderService",
+            "type": "string"
+          },
+          "qualified_name": {
+            "description": "Fully qualified symbol name within the file (e.g. `\"OrderService\"`).",
+            "example": "OrderService",
+            "type": "string"
+          },
+          "signature": {
+            "description": "Compact declaration signature without the implementation body.",
+            "example": "public class OrderService",
+            "type": "string"
+          },
+          "start_line": {
+            "description": "1-based inclusive start line in the source file.",
+            "example": 10,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "qualified_name",
+          "kind",
+          "signature",
+          "start_line",
+          "end_line"
+        ],
+        "type": "object"
+      },
+      "PrComment": {
+        "description": "Compact review comment extracted from Bitbucket PR activities (flattened, acyclic).",
+        "properties": {
+          "author": {
+            "description": "Comment author display name.",
+            "type": "string"
+          },
+          "created_date_ms": {
+            "description": "Created timestamp (epoch milliseconds).",
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "description": "Comment ID (can be passed as `parent_id` when replying via `add_pull_request_comment`).",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Line number if this is an inline diff comment.",
+            "minimum": 0
+          },
+          "parent_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Parent comment ID if this is a reply in a thread.",
+            "format": "int64",
+            "minimum": 0
+          },
+          "path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "File path if this is an inline diff comment."
+          },
+          "state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Comment severity/state (e.g. `\"NORMAL\"`, `\"BLOCKER\"`, or `\"RESOLVED\"`)."
+          },
+          "text": {
+            "description": "Comment markdown text.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "author",
+          "text",
+          "created_date_ms"
+        ],
+        "type": "object"
+      },
+      "PrReviewer": {
+        "description": "Compact reviewer status entry on a pull request.",
+        "properties": {
+          "name": {
+            "description": "Reviewer display name or username.",
+            "type": "string"
+          },
+          "status": {
+            "description": "Review status (`UNAPPROVED`, `APPROVED`, `NEEDS_WORK`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "status"
+        ],
+        "type": "object"
+      },
+      "ProjectSummary": {
+        "description": "Compact Bitbucket project summary.",
+        "properties": {
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional project description."
+          },
+          "key": {
+            "description": "Project key (e.g. `\"PAY\"`).",
+            "example": "PAY",
+            "type": "string"
+          },
+          "name": {
+            "description": "Human-readable project name.",
+            "example": "Payments Platform",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "name"
+        ],
+        "type": "object"
+      },
+      "PullRequestState": {
+        "description": "Pull request state filter for `POST /v1/pr/list`.",
+        "enum": [
+          "OPEN",
+          "MERGED",
+          "DECLINED",
+          "ALL"
+        ],
+        "type": "string"
+      },
+      "PullRequestSummary": {
+        "description": "Token-compact pull request list summary.",
+        "properties": {
+          "author": {
+            "description": "Author display name or username.",
+            "example": "Alice Dev",
+            "type": "string"
+          },
+          "comment_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Number of comments on the pull request, if reported.",
+            "format": "int64",
+            "minimum": 0
+          },
+          "from_branch": {
+            "description": "Source branch name.",
+            "example": "feature/v2",
+            "type": "string"
+          },
+          "id": {
+            "description": "Numeric pull request ID (pass `\"pr:<id>\"` as `git_ref` or `head_ref` in code intelligence tools).",
+            "example": 42,
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "description": "Pull request state (`OPEN`, `MERGED`, `DECLINED`).",
+            "example": "OPEN",
+            "type": "string"
+          },
+          "title": {
+            "description": "Pull request title.",
+            "example": "Add positive amount validation to PaymentService.charge",
+            "type": "string"
+          },
+          "to_branch": {
+            "description": "Target branch name.",
+            "example": "main",
+            "type": "string"
+          },
+          "updated_date_ms": {
+            "description": "Last updated timestamp (epoch milliseconds).",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "state",
+          "author",
+          "from_branch",
+          "to_branch",
+          "updated_date_ms"
+        ],
+        "type": "object"
+      },
+      "ReadBatchItem": {
+        "description": "A single file/symbol/line-range item inside `POST /v1/code/read_batch`.",
+        "properties": {
+          "end_line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional 1-based inclusive end line (capped at 400 lines per item).",
+            "minimum": 1
+          },
+          "path": {
+            "description": "Repository-relative path to the file.",
+            "example": "src/main/java/com/example/PaymentService.java",
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "start_line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": 1,
+            "description": "Optional 1-based inclusive start line (used when `symbol_name` is omitted).",
+            "minimum": 1
+          },
+          "symbol_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional AST symbol name or qualified name to read.",
+            "example": "PaymentService.charge",
+            "pattern": "\\S"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "ReadBatchItemResult": {
+        "description": "Per-item result inside `ReadBatchResponse` (allows partial success without failing the whole batch).",
+        "properties": {
+          "content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Line-numbered source code content when `ok` is `true`."
+          },
+          "end_line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "1-based inclusive end line returned.",
+            "minimum": 0
+          },
+          "error": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ErrorResponse",
+                "description": "Structured error details when `ok` is `false`."
+              }
+            ]
+          },
+          "ok": {
+            "description": "Whether this item succeeded.",
+            "type": "boolean"
+          },
+          "path": {
+            "description": "Requested repository-relative path.",
+            "type": "string"
+          },
+          "start_line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "1-based inclusive start line returned.",
+            "minimum": 0
+          },
+          "symbol_matched": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Qualified symbol name matched, if read by `symbol_name`."
+          },
+          "total_lines": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Total number of lines in the file.",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "path",
+          "ok"
+        ],
+        "type": "object"
+      },
+      "ReadBatchRequest": {
+        "description": "Request payload for `POST /v1/code/read_batch` to read up to 20 code segments in one round-trip.",
+        "properties": {
+          "git_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional Git ref (branch, tag, 40-char commit SHA, full ref, or Bitbucket PR shorthand `\"pr:123\"`).",
+            "example": "main",
+            "maxLength": 256,
+            "pattern": "\\S"
+          },
+          "items": {
+            "description": "List of 1 to 20 read items to fetch in a single batched call.",
+            "items": {
+              "$ref": "#/components/schemas/ReadBatchItem"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "project_key": {
+            "description": "Upstream project key or namespace (e.g. `\"PAY\"`).",
+            "example": "PAY",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          },
+          "repo_slug": {
+            "description": "Repository slug (e.g. `\"payment-gateway\"`).",
+            "example": "payment-gateway",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_key",
+          "repo_slug",
+          "items"
+        ],
+        "type": "object"
+      },
+      "ReadBatchResponse": {
+        "description": "Response payload for `POST /v1/code/read_batch`.",
+        "properties": {
+          "resolved_commit": {
+            "description": "Resolved 40-character Git commit SHA shared by all batch items.",
+            "pattern": "^[0-9a-fA-F]{40}$",
+            "type": "string"
+          },
+          "results": {
+            "description": "Ordered per-item read results matching the input `items` array.",
+            "items": {
+              "$ref": "#/components/schemas/ReadBatchItemResult"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "resolved_commit",
+          "results"
+        ],
+        "type": "object"
+      },
+      "ReadRequest": {
+        "description": "Request payload for `POST /v1/code/read` to read a specific symbol or line range from a file.",
+        "properties": {
+          "end_line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional 1-based inclusive end line (capped at 400 lines per call).",
+            "example": 100,
+            "minimum": 1
+          },
+          "git_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional Git ref (branch, tag, 40-char commit SHA, full ref, or Bitbucket PR shorthand `\"pr:123\"`).",
+            "example": "main",
+            "maxLength": 256,
+            "pattern": "\\S"
+          },
+          "path": {
+            "description": "Repository-relative path to the file.",
+            "example": "src/services/OrderService.java",
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "project_key": {
+            "description": "Upstream project key or namespace (e.g. `\"PAY\"`).",
+            "example": "PAY",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          },
+          "repo_slug": {
+            "description": "Repository slug (e.g. `\"payment-gateway\"`).",
+            "example": "payment-gateway",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          },
+          "start_line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": 1,
+            "description": "Optional 1-based inclusive start line (used when `symbol_name` is omitted; defaults to `1`).",
+            "example": 1,
+            "minimum": 1
+          },
+          "symbol_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional AST symbol name or qualified name to read (e.g. `\"OrderService.createOrder\"` or `\"createOrder\"`).\nWhen provided, `start_line` and `end_line` are derived automatically from the symbol's AST span.",
+            "example": "OrderService.createOrder",
+            "pattern": "\\S"
+          }
+        },
+        "required": [
+          "project_key",
+          "repo_slug",
+          "path"
+        ],
+        "type": "object"
+      },
+      "ReadResponse": {
+        "description": "Response payload for `POST /v1/code/read`.",
+        "properties": {
+          "content": {
+            "description": "Line-numbered source code (`\" 24 | public Order createOrder(...) {\"`).",
+            "type": "string"
+          },
+          "end_line": {
+            "description": "1-based inclusive end line returned.",
+            "example": 58,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Repository-relative file path.",
+            "example": "src/services/OrderService.java",
+            "type": "string"
+          },
+          "resolved_commit": {
+            "description": "Resolved 40-character Git commit SHA.",
+            "example": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+            "pattern": "^[0-9a-fA-F]{40}$",
+            "type": "string"
+          },
+          "start_line": {
+            "description": "1-based inclusive start line returned.",
+            "example": 24,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "symbol_matched": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Qualified symbol name that was matched when reading by `symbol_name`.",
+            "example": "OrderService.createOrder"
+          },
+          "total_lines": {
+            "description": "Total number of lines in the file.",
+            "example": 184,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "resolved_commit",
+          "path",
+          "start_line",
+          "end_line",
+          "total_lines",
+          "content"
+        ],
+        "type": "object"
+      },
+      "RepoTarget": {
+        "description": "Common repository targeting fields shared across all `/v1/code/*` endpoints.",
+        "properties": {
+          "git_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional Git reference: 40-char commit SHA, branch name (e.g. `\"main\"`, `\"feature/auth\"`),\ntag, full ref (e.g. `\"refs/pull-requests/123/from\"`), or Bitbucket PR shorthand `\"pr:123\"`.\nDefaults to the repository's `HEAD` / default branch when omitted.",
+            "example": "main",
+            "maxLength": 256,
+            "pattern": "\\S"
+          },
+          "project_key": {
+            "description": "Upstream project key or namespace (e.g. `\"PAY\"` for Bitbucket DC or an organization name).\nMust contain only `[A-Za-z0-9_.-]+` characters.",
+            "example": "PAY",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          },
+          "repo_slug": {
+            "description": "Repository slug (e.g. `\"payment-gateway\"`).\nMust contain only `[A-Za-z0-9_.-]+` characters.",
+            "example": "payment-gateway",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_key",
+          "repo_slug"
+        ],
+        "type": "object"
+      },
+      "RepositorySummary": {
+        "description": "Compact Bitbucket repository summary.",
+        "properties": {
+          "default_branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Default branch name if reported by upstream.",
+            "example": "main"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional repository description."
+          },
+          "name": {
+            "description": "Human-readable repository name.",
+            "example": "Payment Gateway",
+            "type": "string"
+          },
+          "project_key": {
+            "description": "Project key owning this repository.",
+            "example": "PAY",
+            "type": "string"
+          },
+          "repo_slug": {
+            "description": "Repository slug.",
+            "example": "payment-gateway",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_key",
+          "repo_slug",
+          "name"
+        ],
+        "type": "object"
+      },
+      "StatusResponse": {
+        "description": "Disk budget and bare-repository cache status returned by `GET /v1/status`.",
+        "properties": {
+          "cached_repos_count": {
+            "description": "Number of bare repositories currently cached on disk.",
+            "example": 2,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "idle_eviction_seconds": {
+            "description": "Minimum idle duration (seconds) before a cached repository becomes eligible for LRU eviction.",
+            "example": 1800,
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_budget_bytes": {
+            "description": "Configured maximum disk budget across all cached bare repositories, in bytes.",
+            "example": 5368709120,
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repos": {
+            "description": "List of cached bare repositories sorted by most recently accessed first.",
+            "items": {
+              "$ref": "#/components/schemas/CachedRepoStatus"
+            },
+            "type": "array"
+          },
+          "used_bytes": {
+            "description": "Current aggregate disk usage across all cached bare repositories, in bytes.",
+            "example": 29412864,
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "max_budget_bytes",
+          "used_bytes",
+          "cached_repos_count",
+          "idle_eviction_seconds",
+          "repos"
+        ],
+        "type": "object"
+      },
+      "SymbolKind": {
+        "description": "Structural AST symbol category.",
+        "enum": [
+          "class",
+          "interface",
+          "struct",
+          "enum",
+          "method",
+          "function",
+          "field",
+          "constant"
+        ],
+        "type": "string"
+      },
+      "SymbolMatch": {
+        "description": "A single AST symbol match returned by `POST /v1/code/symbols`.",
+        "properties": {
+          "end_line": {
+            "description": "1-based inclusive end line.",
+            "example": 58,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SymbolKind",
+            "description": "Symbol kind."
+          },
+          "name": {
+            "description": "Unqualified symbol name.",
+            "example": "createOrder",
+            "type": "string"
+          },
+          "path": {
+            "description": "Repository-relative file path containing the symbol.",
+            "example": "src/services/OrderService.java",
+            "type": "string"
+          },
+          "qualified_name": {
+            "description": "Qualified symbol name within the file.",
+            "example": "OrderService.createOrder",
+            "type": "string"
+          },
+          "signature": {
+            "description": "Compact declaration signature.",
+            "example": "public Order createOrder(OrderRequest req)",
+            "type": "string"
+          },
+          "start_line": {
+            "description": "1-based inclusive start line.",
+            "example": 24,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "name",
+          "qualified_name",
+          "kind",
+          "signature",
+          "start_line",
+          "end_line"
+        ],
+        "type": "object"
+      },
+      "SymbolSearchRequest": {
+        "description": "Request payload for `POST /v1/code/symbols` to search AST symbol definitions across the repository.",
+        "properties": {
+          "git_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional Git ref (branch, tag, 40-char commit SHA, full ref, or Bitbucket PR shorthand `\"pr:123\"`).",
+            "example": "main",
+            "maxLength": 256,
+            "pattern": "\\S"
+          },
+          "kinds": {
+            "anyOf": [
+              {
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional filter restricting results to specific symbol kinds.",
+            "items": {
+              "$ref": "#/components/schemas/SymbolKind"
+            }
+          },
+          "limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": 30,
+            "description": "Maximum number of symbol matches to return (default: `30`, max: `100`).",
+            "example": 30,
+            "maximum": 100,
+            "minimum": 1
+          },
+          "match_mode": {
+            "$ref": "#/components/schemas/MatchMode",
+            "default": "substring",
+            "description": "Match mode: `exact`, `prefix`, or `substring` (default: `substring`)."
+          },
+          "path_glob": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional glob pattern to restrict which file paths are searched (e.g. `\"src/**/*.java\"`).",
+            "example": "src/**/*.java"
+          },
+          "project_key": {
+            "description": "Upstream project key or namespace (e.g. `\"PAY\"`).",
+            "example": "PAY",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          },
+          "query": {
+            "description": "Case-insensitive symbol name query (matches against both simple and qualified names).",
+            "example": "createOrder",
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "repo_slug": {
+            "description": "Repository slug (e.g. `\"payment-gateway\"`).",
+            "example": "payment-gateway",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_key",
+          "repo_slug",
+          "query"
+        ],
+        "type": "object"
+      },
+      "SymbolSearchResponse": {
+        "description": "Response payload for `POST /v1/code/symbols`.",
+        "properties": {
+          "matches": {
+            "description": "Matching AST symbol definitions.",
+            "items": {
+              "$ref": "#/components/schemas/SymbolMatch"
+            },
+            "type": "array"
+          },
+          "resolved_commit": {
+            "description": "Resolved 40-character Git commit SHA.",
+            "example": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+            "pattern": "^[0-9a-fA-F]{40}$",
+            "type": "string"
+          },
+          "total_matches": {
+            "description": "Total number of matching symbol definitions found before applying `limit`.",
+            "example": 3,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "description": "True if more matches existed than were returned due to `limit`.",
+            "example": false,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "resolved_commit",
+          "total_matches",
+          "truncated",
+          "matches"
+        ],
+        "type": "object"
+      },
+      "TreeRequest": {
+        "description": "Request payload for `POST /v1/code/tree` to list repository file paths.",
+        "properties": {
+          "git_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional Git ref (branch, tag, 40-char commit SHA, full ref, or Bitbucket PR shorthand `\"pr:123\"`).\nDefaults to repository `HEAD` when omitted.",
+            "example": "main",
+            "maxLength": 256,
+            "pattern": "\\S"
+          },
+          "glob": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional glob filter applied to file paths (e.g. `\"*.java\"`, `\"**/*.rs\"`).",
+            "example": "*.java"
+          },
+          "limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": 500,
+            "description": "Maximum number of file entries to return (default: `500`, max: `5000`).",
+            "example": 500,
+            "maximum": 5000,
+            "minimum": 1
+          },
+          "max_depth": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": 4,
+            "description": "Maximum directory depth relative to `path_prefix` (default: `4`, max: `15`).",
+            "example": 4,
+            "maximum": 15,
+            "minimum": 1
+          },
+          "path_prefix": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional directory prefix to scope the listing (e.g. `\"src/main/java\"`). Defaults to root `\"\"`.",
+            "example": "src"
+          },
+          "project_key": {
+            "description": "Upstream project key or namespace (e.g. `\"PAY\"`).",
+            "example": "PAY",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          },
+          "repo_slug": {
+            "description": "Repository slug (e.g. `\"payment-gateway\"`).",
+            "example": "payment-gateway",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_key",
+          "repo_slug"
+        ],
+        "type": "object"
+      },
+      "TreeResponse": {
+        "description": "Response payload for `POST /v1/code/tree`.",
+        "properties": {
+          "entries": {
+            "description": "Sorted list of matching repository-relative file paths.",
+            "example": [
+              "src/main.rs",
+              "src/lib.rs"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "resolved_commit": {
+            "description": "Full 40-character Git commit SHA resolved for the requested `git_ref`.\nPass this SHA back as `git_ref` in follow-up calls for deterministic, zero-fetch reads.",
+            "example": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+            "pattern": "^[0-9a-fA-F]{40}$",
+            "type": "string"
+          },
+          "total_entries": {
+            "description": "Total number of matching file paths found before applying `limit`.",
+            "example": 42,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "description": "True if more entries matched than were returned due to `limit`.",
+            "example": false,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "resolved_commit",
+          "total_entries",
+          "truncated",
+          "entries"
+        ],
+        "type": "object"
+      },
+      "UsageMatch": {
+        "description": "A single code usage/reference match returned by `POST /v1/code/usages`.",
+        "properties": {
+          "enclosing_symbol": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Qualified name of the innermost AST symbol (class/method/function) enclosing the matched line, if any.",
+            "example": "CheckoutController.submitPayment"
+          },
+          "line": {
+            "description": "1-based line number of the match.",
+            "example": 47,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Repository-relative file path.",
+            "example": "src/controllers/CheckoutController.java",
+            "type": "string"
+          },
+          "snippet": {
+            "description": "Line-numbered code snippet centered around the matched line.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "line",
+          "snippet"
+        ],
+        "type": "object"
+      },
+      "UsageScopeFilter": {
+        "description": "AST scope filtering mode for `POST /v1/code/usages`.",
+        "enum": [
+          "all",
+          "code_only",
+          "call_sites_only"
+        ],
+        "type": "string"
+      },
+      "UsageSearchRequest": {
+        "description": "Request payload for `POST /v1/code/usages` to find identifier or regex references across the repository.",
+        "properties": {
+          "context_lines": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": 2,
+            "description": "Number of context lines to include above and below each matched line (default: `2`, max: `5`).",
+            "example": 2,
+            "maximum": 5,
+            "minimum": 0
+          },
+          "git_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional Git ref (branch, tag, 40-char commit SHA, full ref, or Bitbucket PR shorthand `\"pr:123\"`).",
+            "example": "main",
+            "maxLength": 256,
+            "pattern": "\\S"
+          },
+          "is_regex": {
+            "default": false,
+            "description": "Treat `query` as a regular expression when `true`; otherwise match literal text (default: `false`).",
+            "example": false,
+            "type": "boolean"
+          },
+          "limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": 40,
+            "description": "Maximum number of usage matches to return (default: `40`, max: `100`).",
+            "example": 40,
+            "maximum": 100,
+            "minimum": 1
+          },
+          "path_glob": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional glob pattern to restrict which file paths are searched (e.g. `\"**/*.go\"`).",
+            "example": "**/*.java"
+          },
+          "project_key": {
+            "description": "Upstream project key or namespace (e.g. `\"PAY\"`).",
+            "example": "PAY",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          },
+          "query": {
+            "description": "Identifier or regular expression pattern to search for.",
+            "example": "charge",
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "repo_slug": {
+            "description": "Repository slug (e.g. `\"payment-gateway\"`).",
+            "example": "payment-gateway",
+            "maxLength": 128,
+            "not": {
+              "pattern": "^\\.$|\\.\\."
+            },
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "type": "string"
+          },
+          "scope_filter": {
+            "$ref": "#/components/schemas/UsageScopeFilter",
+            "default": "code_only",
+            "description": "AST scope filter: `all`, `code_only` (default), or `call_sites_only`."
+          }
+        },
+        "required": [
+          "project_key",
+          "repo_slug",
+          "query"
+        ],
+        "type": "object"
+      },
+      "UsageSearchResponse": {
+        "description": "Response payload for `POST /v1/code/usages`.",
+        "properties": {
+          "resolved_commit": {
+            "description": "Resolved 40-character Git commit SHA.",
+            "example": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+            "pattern": "^[0-9a-fA-F]{40}$",
+            "type": "string"
+          },
+          "total_matches": {
+            "description": "Total number of matching usages found before applying `limit`.",
+            "example": 12,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "description": "True if more matches existed than were returned due to `limit`.",
+            "example": false,
+            "type": "boolean"
+          },
+          "usages": {
+            "description": "Matched code usages with enclosing symbol context and line-numbered snippets.",
+            "items": {
+              "$ref": "#/components/schemas/UsageMatch"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "resolved_commit",
+          "total_matches",
+          "truncated",
+          "usages"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "description": "Lightweight, stateless REST & MCP (Streamable HTTP 2026-07-28) API providing structural code reading, batched reads, Tree-sitter AST symbol outlines, AST-aware diffs (with automatic Bitbucket PR base resolution), symbol commit history, reverse-import dependents, symbol search, git-grep-accelerated AST usage discovery, and Bitbucket Data Center SCM/PR workflow tools.",
+    "license": {
+      "identifier": "MIT",
+      "name": "MIT"
+    },
+    "title": "repodex — Stateless Git & Tree-sitter Code Intelligence API",
+    "version": "1.2.2"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/healthz": {
+      "get": {
+        "operationId": "healthz",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            },
+            "description": "Service is healthy and ready to serve requests."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Git binary missing or DATA_DIR is not writable."
+          }
+        },
+        "summary": "Liveness and readiness probe verifying `git` availability and `DATA_DIR` write permissions.",
+        "tags": [
+          "Health & Operations"
+        ]
+      }
+    },
+    "/v1/code/commit": {
+      "post": {
+        "description": "Use create_branch with base_branch or append_commit without base_branch. Pin base_commit to the current branch HEAD. Use original file coordinates. create_file takes content, replace_text takes unique old_text and new_text, replace_lines takes start_line, end_line and content. Java replace_symbol and append_member take symbol_name and content. Check remote state before retrying. Contribution branch names must start with repodex/.",
+        "operationId": "commit_code_changes",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CommitChangesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommitChangesResponse"
+                }
+              }
+            },
+            "description": "Pushed commit"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid edits or syntax"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Disabled or outside namespace"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing branch or file"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict or rejected push"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "File too large"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Upstream error"
+          }
+        },
+        "summary": "Commit and push one atomic set of text edits. No compilation or tests.",
+        "tags": [
+          "Code Contribution"
+        ]
+      }
+    },
+    "/v1/code/dependents": {
+      "post": {
+        "description": "Import matching is heuristic. Pass path for module context or query for token search. Verify candidates and use find_code_usages for implicit references. Reuse the full resolved_commit SHA as git_ref across follow-up reads.",
+        "operationId": "find_file_dependents",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DependentsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DependentsResponse"
+                }
+              }
+            },
+            "description": "Files importing the target file, module, or symbol."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing both path and query, or invalid glob."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Repository, ref, or target path not found."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Disk budget exhausted."
+          }
+        },
+        "summary": "Find files whose import/use statements reference a target file, module, or symbol.",
+        "tags": [
+          "Code Intelligence"
+        ]
+      }
+    },
+    "/v1/code/diff": {
+      "post": {
+        "description": "For Bitbucket PRs set head_ref to pr:42 and omit base_ref. Start large reviews with include_patch=false. Pin git_ref to head_commit for additions or base_commit for deletions (use old_path if present). Narrow truncated diffs with path_glob, passing both returned SHAs as base_ref and head_ref. A head SHA alone compares against its parent.",
+        "operationId": "get_code_diff",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DiffRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiffResponse"
+                }
+              }
+            },
+            "description": "Structured diff enriched with affected AST symbols per hunk."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid input parameters."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Repository or Git ref not found."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Disk budget exhausted."
+          }
+        },
+        "summary": "Compare two Git refs (`base_ref` vs `head_ref`) and enrich every diff hunk with affected AST symbols.",
+        "tags": [
+          "Code Intelligence"
+        ]
+      }
+    },
+    "/v1/code/history": {
+      "post": {
+        "description": "Pass path with symbol_name. Specify parameter types for overloaded Java methods. For PR-only history use git_ref=from_commit and base_ref=to_commit. Reuse the full resolved_commit SHA as git_ref across follow-up reads.",
+        "operationId": "get_code_history",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HistoryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HistoryResponse"
+                }
+              }
+            },
+            "description": "Commit history entries in reverse chronological order."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid input (e.g. symbol_name without path)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Repository, ref, file path, or symbol not found."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Disk budget exhausted."
+          }
+        },
+        "summary": "Inspect commit history for a repository, specific file, or exact AST symbol span (`git log -L`).",
+        "tags": [
+          "Code Intelligence"
+        ]
+      }
+    },
+    "/v1/code/outline": {
+      "post": {
+        "description": "Use before reading unfamiliar files. Choose exact line ranges for ambiguous Java overloads. Reuse the full resolved_commit SHA as git_ref across follow-up reads.",
+        "operationId": "get_file_outline",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OutlineRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutlineResponse"
+                }
+              }
+            },
+            "description": "Structural AST outline of the requested file."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid input or binary file."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Repository, Git ref, or file path not found."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "File exceeds MAX_FILE_BYTES."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Disk budget exhausted."
+          }
+        },
+        "summary": "Extract a token-saving Tree-sitter AST outline of a file (imports and symbol hierarchy with bodies stripped).",
+        "tags": [
+          "Code Intelligence"
+        ]
+      }
+    },
+    "/v1/code/read": {
+      "post": {
+        "description": "symbol_name takes precedence over lines. Use Class.method(String) for Java overloads. Continue long reads by line without symbol_name. Reuse the full resolved_commit SHA as git_ref across follow-up reads.",
+        "operationId": "read_code_segment",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadResponse"
+                }
+              }
+            },
+            "description": "Line-numbered source code segment."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid input or line range."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Repository, ref, file path, or symbol not found."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "File exceeds MAX_FILE_BYTES."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Disk budget exhausted."
+          }
+        },
+        "summary": "Read a targeted code segment from a file by AST `symbol_name` or 1-based line range (max 400 lines).",
+        "tags": [
+          "Code Intelligence"
+        ]
+      }
+    },
+    "/v1/code/read_batch": {
+      "post": {
+        "description": "Group reads at one git_ref. Check each item’s ok and error. Use signatures for Java overloads or omit symbol_name and pass line ranges. Each read is capped at 400 lines. Reuse the full resolved_commit SHA as git_ref across follow-up reads.",
+        "operationId": "read_code_batch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReadBatchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadBatchResponse"
+                }
+              }
+            },
+            "description": "Ordered per-item read results (supports partial success)."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Empty batch or exceeds 20 items."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Repository or Git ref not found."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Disk budget exhausted."
+          }
+        },
+        "summary": "Read up to 20 files, AST symbols, or line ranges in a single batched HTTP round-trip.",
+        "tags": [
+          "Code Intelligence"
+        ]
+      }
+    },
+    "/v1/code/symbols": {
+      "post": {
+        "description": "Use exact for known names, substring for discovery. For Java overloads, reuse the returned line range or specify parameter types. Narrow truncated results with kinds or path_glob. Reuse the full resolved_commit SHA as git_ref across follow-up reads.",
+        "operationId": "search_symbols",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SymbolSearchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SymbolSearchResponse"
+                }
+              }
+            },
+            "description": "Matching AST symbol definitions across the repository."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid query or glob."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Repository or Git ref not found."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Disk budget exhausted."
+          }
+        },
+        "summary": "Search AST symbol definitions across all supported source files in the repository, ignoring comments and strings.",
+        "tags": [
+          "Code Intelligence"
+        ]
+      }
+    },
+    "/v1/code/tree": {
+      "post": {
+        "description": "Scope large repositories with path_prefix and glob. Narrow the scope if truncated. Reuse the full resolved_commit SHA as git_ref across follow-up reads.",
+        "operationId": "get_directory_tree",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TreeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TreeResponse"
+                }
+              }
+            },
+            "description": "Filtered repository file paths and resolved commit SHA."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid input parameters."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Repository or Git ref not found."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Disk budget exhausted; retry after Retry-After seconds."
+          }
+        },
+        "summary": "List file paths in a Git repository at a given ref without checking out a working tree.",
+        "tags": [
+          "Code Intelligence"
+        ]
+      }
+    },
+    "/v1/code/usages": {
+      "post": {
+        "description": "Prefer literal queries. Use all for text, config and comments, code_only for code, call_sites_only for supported AST calls. Hits are candidate lines, not resolved references. Narrow truncated results with path_glob. Reuse the full resolved_commit SHA as git_ref across follow-up reads.",
+        "operationId": "find_code_usages",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UsageSearchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsageSearchResponse"
+                }
+              }
+            },
+            "description": "Matching code usages with enclosing symbol context and line-numbered snippets."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid query, regex, or glob."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Repository or Git ref not found."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Disk budget exhausted."
+          }
+        },
+        "summary": "Find references/usages of an identifier or regex across the repository with `git grep` pre-filtering and Tree-sitter AST scope filtering.",
+        "tags": [
+          "Code Intelligence"
+        ]
+      }
+    },
+    "/v1/pr/comment": {
+      "post": {
+        "description": "Post only on explicit request after checking existing feedback and verifying the current PR head. Supply path for inline lines.",
+        "operationId": "add_pull_request_comment",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddPrCommentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AddPrCommentResponse"
+                }
+              }
+            },
+            "description": "Comment posted successfully."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid input."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Write tools are disabled (set ENABLE_WRITE_TOOLS=true)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Repository or pull request not found."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Upstream Bitbucket REST API error."
+          }
+        },
+        "summary": "Post a general, reply, or inline file/line comment on a Bitbucket pull request (requires `ENABLE_WRITE_TOOLS=true`).",
+        "tags": [
+          "Bitbucket SCM & Pull Requests"
+        ]
+      }
+    },
+    "/v1/pr/create": {
+      "post": {
+        "description": "Use the returned commit_sha as source_commit. Review the diff first. State whether CI is pending and check existing PRs before retrying. Contribution branch names must start with repodex/.",
+        "operationId": "create_pull_request",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreatePullRequestRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatePullRequestResponse"
+                }
+              }
+            },
+            "description": "Created PR"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Disabled or outside namespace"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing branch or repository"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflicting PR or stale branch"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bitbucket error"
+          }
+        },
+        "summary": "Open a same-repository Bitbucket pull request for a pushed contribution.",
+        "tags": [
+          "Code Contribution"
+        ]
+      }
+    },
+    "/v1/pr/get": {
+      "post": {
+        "description": "Compare from_commit with the diff head_commit before reviewing. If they match, pin git_ref to that SHA for source reads. Otherwise refresh the PR and diff. Comments may be incomplete at comments_limit.",
+        "operationId": "get_pull_request",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GetPullRequestRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GetPullRequestResponse"
+                }
+              }
+            },
+            "description": "Pull request metadata and optional filtered review comments."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid input."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Repository or pull request not found."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Upstream Bitbucket REST API error."
+          }
+        },
+        "summary": "Fetch pull request metadata (title, description, source/target refs, reviewers) and optional filtered review comments.",
+        "tags": [
+          "Bitbucket SCM & Pull Requests"
+        ]
+      }
+    },
+    "/v1/pr/list": {
+      "post": {
+        "operationId": "list_pull_requests",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ListPullRequestsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListPullRequestsResponse"
+                }
+              }
+            },
+            "description": "Compact list of pull requests."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid input."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Repository not found."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Upstream Bitbucket REST API error."
+          }
+        },
+        "summary": "List pull requests for a Bitbucket repository (token-trimmed summary).",
+        "tags": [
+          "Bitbucket SCM & Pull Requests"
+        ]
+      }
+    },
+    "/v1/scm/branches": {
+      "post": {
+        "description": "Use the selected branch’s latest_commit SHA as git_ref for consistent reads.",
+        "operationId": "list_branches",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ListBranchesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListBranchesResponse"
+                }
+              }
+            },
+            "description": "Compact list of repository branches."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid project_key or repo_slug."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Repository not found."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Upstream Bitbucket REST API error."
+          }
+        },
+        "summary": "List branches of a Bitbucket repository without cloning it to disk.",
+        "tags": [
+          "Bitbucket SCM & Pull Requests"
+        ]
+      }
+    },
+    "/v1/scm/projects": {
+      "post": {
+        "operationId": "list_projects",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ListProjectsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListProjectsResponse"
+                }
+              }
+            },
+            "description": "Compact list of accessible projects."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Upstream Bitbucket REST API error."
+          }
+        },
+        "summary": "List accessible Bitbucket Data Center projects (with optional name filter).",
+        "tags": [
+          "Bitbucket SCM & Pull Requests"
+        ]
+      }
+    },
+    "/v1/scm/repos": {
+      "post": {
+        "operationId": "list_repositories",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ListRepositoriesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListRepositoriesResponse"
+                }
+              }
+            },
+            "description": "Compact list of repositories."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid project_key."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Upstream Bitbucket REST API error."
+          }
+        },
+        "summary": "List repositories in a Bitbucket project (or across all accessible projects).",
+        "tags": [
+          "Bitbucket SCM & Pull Requests"
+        ]
+      }
+    },
+    "/v1/status": {
+      "get": {
+        "operationId": "get_status",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatusResponse"
+                }
+              }
+            },
+            "description": "Current disk budget metrics and cached repositories."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized."
+          }
+        },
+        "summary": "Inspect bare-repository disk budget usage and cached repository eviction status.",
+        "tags": [
+          "Health & Operations"
+        ]
+      }
+    }
+  },
+  "tags": [
+    {
+      "description": "Liveness, readiness, and bare-repository disk budget telemetry.",
+      "name": "Health & Operations"
+    },
+    {
+      "description": "Stateless local Bare Git & Tree-sitter endpoints for trees, AST outlines, symbol/batch reads, AST-aware diffs, history, dependents, symbol search, and usage discovery.",
+      "name": "Code Intelligence"
+    },
+    {
+      "description": "Token-trimmed Bitbucket Data Center discovery and pull request workflow endpoints.",
+      "name": "Bitbucket SCM & Pull Requests"
+    }
+  ]
+}

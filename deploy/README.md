@@ -30,7 +30,7 @@ oc apply -f deploy/route.yaml
 
 ## Gateway registration and upgrades
 
-The manifest pins the v1.2.1 multi-architecture image. After rollout check `/healthz`, configure the gateway upstream with the service URL ending in `/mcp` and provide the configured Bearer token. Refresh discovery and check for 14 tools by default. ENABLE_WRITE_TOOLS adds PR comments. ENABLE_CODE_CONTRIBUTION adds commit/push and PR creation. Restrict credentials and callers before enabling writes. CODE_CONTRIBUTION_BRANCH_PREFIX defaults to repodex/ and is shared by all callers.
+The manifest pins the v1.2.2 multi-architecture image. After rollout check `/healthz`, configure the gateway upstream with the service URL ending in `/mcp` and provide the configured Bearer token. Refresh discovery and check for 14 tools by default. ENABLE_WRITE_TOOLS adds PR comments. ENABLE_CODE_CONTRIBUTION adds commit/push and PR creation. Restrict credentials and callers before enabling writes. CODE_CONTRIBUTION_BRANCH_PREFIX defaults to repodex/ and is shared by all callers.
 
 For REST imports fetch `/openapi.json` with the same authorization. Use OpenAPI 3.1 schema semantics for annotations next to local references. Each replica needs a separate writable cache directory. The in-process locks do not coordinate shared volumes.
 
