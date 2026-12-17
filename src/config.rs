@@ -95,7 +95,7 @@ impl Default for Config {
             data_dir: PathBuf::from("./data/repos"),
             max_disk_budget_bytes: 5_368_709_120, // 5 GiB
             idle_eviction_seconds: 1800,          // 30 minutes
-            sync_ttl_seconds: 60,
+            sync_ttl_seconds: 30,
             max_file_bytes: 524_288, // 512 KiB
             symbol_cache_max_entries: 20_000,
             api_auth_token: None,

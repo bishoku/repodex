@@ -31,7 +31,7 @@ flowchart LR
 - **Transparent lazy clone & singleflight sync:** No `initialize` endpoint. Concurrent requests for the same repo/ref coalesce into a single upstream `git clone`/`git fetch`, gated by `SYNC_TTL_SECONDS`. Locally available commit SHAs skip ref refreshes. Partial clones may still need blob downloads.
 - **Disk budget & idle LRU eviction:** Enforces `MAX_DISK_BUDGET_BYTES`. Evicts oldest bare repos idle for at least `IDLE_EVICTION_SECONDS` (default 30 min); returns `503 Service Unavailable` with `Retry-After` if all cached repos are actively leased.
 - **`blob_sha`-keyed Tree-sitter cache & `git grep` + Rayon acceleration:** Parses Java, Go, Rust, TypeScript/TSX, JavaScript, and Python in parallel across CPU cores (with seamless plain-text fallback for `.yaml`, `.md`, `.sql`, etc.), pre-filters `/v1/code/usages` natively via `git grep` over packfiles, caches compact `SymbolNode` hierarchies by Git `blob_sha`, and drops raw AST trees immediately.
-- **OpenAPI 3.1 + Native Stateless MCP (`2026-07-28` via `rmcp`):** Live acyclic OpenAPI 3.1 spec at `/openapi.json`, interactive Scalar docs at `/docs`, and a built-in **stateless Streamable HTTP MCP endpoint** at `POST /mcp` exposing 14 read tools and up to 3 optional write tools directly to MCP clients.
+- **OpenAPI 3.1 + Native Stateless MCP (`2026-07-28` via `rmcp`):** Download [openapi.json](openapi.json) without starting the server. The file includes all 17 tools with the default contribution prefix. For deployment-specific imports, use the live spec at `/openapi.json`, interactive Scalar docs at `/docs`, and a built-in **stateless Streamable HTTP MCP endpoint** at `POST /mcp` exposing 14 read tools and up to 3 optional write tools directly to MCP clients.
 
 ---
 
@@ -70,7 +70,7 @@ Import matches are candidates. Explicit query tokens can broaden path results. W
 
 ### Freshness and diagnostics
 
-Moving refs refresh on demand after `SYNC_TTL_SECONDS` (60 seconds by default). There is no background poll. Full tree listings share a process-local cache keyed by repository and resolved SHA, weighted to approximately 32 MiB with ten minutes of idle expiry. A new commit gets a separate entry. Targeted reads can bypass the cache. Parsed indexes are shared by blob and grammar.
+Moving refs refresh on demand after `SYNC_TTL_SECONDS` (30 seconds by default). There is no background poll. Replicas refresh independently. For consistent reads, reuse the first `resolved_commit` as `git_ref`. For PRs, pin both `base_commit` and `head_commit` as `base_ref` and `head_ref` when narrowing a diff. Full tree listings share a process-local cache keyed by repository and resolved SHA, weighted to approximately 32 MiB with ten minutes of idle expiry. A new commit gets a separate entry. Targeted reads can bypass the cache. Parsed indexes are shared by blob and grammar.
 
 Set `RUST_LOG=repodex=debug` and `LOG_FORMAT=json` for phase timings in microseconds, tree hits, scan cache counts and result limits. These events omit request arguments and source text. The HTTP timeout is 120 seconds. Cancellation requests termination of direct Git children. CPU work already running on blocking workers can finish after a timeout. Large diffs still buffer Git output even in compact mode.
 
@@ -84,7 +84,7 @@ docker run --rm -p 8080:8080 \
   -e GIT_BASE_URL="https://git.example.com" \
   -e GIT_AUTH_TOKEN="your-pat-token" \
   -v repodex_data:/data \
-  docker.io/bishoku/repodex:v1.2.1
+  docker.io/bishoku/repodex:v1.2.2
 ```
 
 ### Docker Compose
@@ -143,7 +143,7 @@ curl http://localhost:8080/openapi.json
 | `DATA_DIR` | `./data/repos` | Directory storing bare repositories |
 | `MAX_DISK_BUDGET_BYTES` | `5368709120` (5 GiB) | Max total disk usage across all cached bare repos |
 | `IDLE_EVICTION_SECONDS` | `1800` (30 min) | Minimum idle time before a repo is eligible for LRU eviction |
-| `SYNC_TTL_SECONDS` | `60` | Minimum interval before re-fetching a cached ref |
+| `SYNC_TTL_SECONDS` | `30` | Minimum interval before re-fetching a cached ref |
 | `MAX_FILE_BYTES` | `524288` (512 KiB) | Partial-clone blob limit and max single file size |
 | `SYMBOL_CACHE_MAX_ENTRIES` | `20000` | Max parsed `blob_sha` symbol tables in RAM |
 | `API_AUTH_TOKEN` | *(empty)* | If set, requires `Authorization: Bearer <token>` on all routes except `/healthz` |

@@ -305,3 +305,22 @@ fn normalize_union(obj: &mut serde_json::Map<String, Value>) {
         }
     }
 }
+
+#[test]
+fn published_openapi_matches_all_tools() {
+    let spec = configured(&crate::Config {
+        enable_write_tools: true,
+        enable_code_contribution: true,
+        ..Default::default()
+    });
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("openapi.json");
+    if std::env::var("REPODEX_UPDATE_OPENAPI").as_deref() == Ok("1") {
+        std::fs::write(
+            &path,
+            format!("{}\n", serde_json::to_string_pretty(&spec).unwrap()),
+        )
+        .unwrap();
+    }
+    let published: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert!(published == spec, "Regenerate openapi.json with REPODEX_UPDATE_OPENAPI=1 cargo test --lib published_openapi_matches_all_tools");
+}

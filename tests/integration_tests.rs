@@ -348,7 +348,6 @@ fn test_config(upstream_root: &Path, data_dir: &Path) -> Config {
         git_base_url: format!("file://{}", upstream_root.display()),
         git_url_template: "{base_url}/scm/{project}/{repo}.git".to_string(),
         data_dir: data_dir.to_path_buf(),
-        sync_ttl_seconds: 60,
         ..Config::default()
     }
 }
@@ -1285,6 +1284,10 @@ async fn test_stateless_mcp_streamable_http_2026_07_28() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(init_res["result"]["protocolVersion"], "2025-11-25");
+    assert!(init_res["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("base_ref=base_commit"));
     assert_eq!(init_res["result"]["serverInfo"]["name"], "repodex");
 
     // 2. notifications/initialized -> 202 Accepted
@@ -1429,7 +1432,14 @@ async fn test_stateless_mcp_streamable_http_2026_07_28() {
     let review = prompt_get["result"]["messages"][0]["content"]["text"]
         .as_str()
         .unwrap();
-    for term in ["from_commit", "base_commit", "old_path", "truncated"] {
+    for term in [
+        "from_commit",
+        "base_ref=base_commit",
+        "head_ref=head_commit",
+        "git_ref",
+        "old_path",
+        "truncated",
+    ] {
         assert!(review.contains(term), "{term}");
     }
 
@@ -1470,10 +1480,16 @@ async fn test_stateless_mcp_streamable_http_2026_07_28() {
     .await;
     assert_eq!(st, StatusCode::OK, "read_res={read_res}");
     assert_eq!(read_res["result"]["resultType"], "complete");
-    assert!(read_res["result"]["contents"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("repodex Agent Playbook"));
+    let playbook = read_res["result"]["contents"][0]["text"].as_str().unwrap();
+    for term in [
+        "repodex Agent Playbook",
+        "resolved_commit",
+        "git_ref",
+        "base_ref=base_commit",
+        "head_ref=head_commit",
+    ] {
+        assert!(playbook.contains(term), "{term}");
+    }
 }
 
 // ============================================================================
@@ -2154,6 +2170,13 @@ async fn rest_and_mcp_contracts() {
         };
         let name = post["operationId"].as_str().unwrap();
         let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        if tool["inputSchema"]["properties"].get("git_ref").is_some() {
+            let tip = post["description"].as_str().unwrap();
+            assert!(
+                tip.contains("resolved_commit") && tip.contains("git_ref"),
+                "{name}"
+            );
+        }
         if let Some(tip) = post["description"].as_str() {
             assert!(
                 tool["description"].as_str().unwrap().contains(tip),

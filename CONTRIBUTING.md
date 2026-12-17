@@ -29,3 +29,10 @@ Thank you for your interest in contributing to `repodex`!
 ### Contract checks
 
 Run `REPODEX_CONTRACTS=/tmp/contracts.json cargo test --locked --all-targets`, then `python3 tests/check_contracts.py /tmp/contracts.json` with the CI version of jsonschema installed. The check compares normalized SHA-256 fingerprints of REST routes, components and tools against `tests/contracts-v1.json`. Operation descriptions and summaries can change independently. Review any structural change and its migration implications before updating the affected fingerprints.
+
+## OpenAPI snapshot
+
+After a version or API documentation change, run
+`REPODEX_UPDATE_OPENAPI=1 cargo test --locked --lib published_openapi_matches_all_tools`
+and commit the generated `openapi.json`. The normal test suite checks it against
+the schema with both write features enabled and the default branch prefix.
