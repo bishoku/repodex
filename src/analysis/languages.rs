@@ -10,6 +10,11 @@ pub enum SupportedLanguage {
     Tsx,
     JavaScript,
     Python,
+    CSharp,
+    Kotlin,
+    Yaml,
+    Xml,
+    Sql,
     PlainText,
 }
 
@@ -29,6 +34,11 @@ impl SupportedLanguage {
             Some("tsx") => Self::Tsx,
             Some("js" | "jsx" | "mjs" | "cjs") => Self::JavaScript,
             Some("py" | "pyi") => Self::Python,
+            Some("cs") => Self::CSharp,
+            Some("kt" | "kts") => Self::Kotlin,
+            Some("yaml" | "yml") => Self::Yaml,
+            Some("xml" | "csproj" | "props" | "targets" | "wsdl") => Self::Xml,
+            Some("sql") => Self::Sql,
             _ => Self::PlainText,
         }
     }
@@ -43,6 +53,11 @@ impl SupportedLanguage {
             Self::Tsx => "tsx",
             Self::JavaScript => "javascript",
             Self::Python => "python",
+            Self::CSharp => "csharp",
+            Self::Kotlin => "kotlin",
+            Self::Yaml => "yaml",
+            Self::Xml => "xml",
+            Self::Sql => "sql",
             Self::PlainText => "text",
         }
     }
@@ -50,6 +65,28 @@ impl SupportedLanguage {
     /// Returns true if Tree-sitter structural analysis is supported for this language.
     pub fn is_ast_supported(&self) -> bool {
         !matches!(self, Self::PlainText)
+    }
+
+    pub fn supports_calls(self) -> bool {
+        self.is_ast_supported() && !matches!(self, Self::Yaml | Self::Xml | Self::Sql)
+    }
+
+    pub fn supports_imports(self) -> bool {
+        !matches!(self, Self::PlainText | Self::Yaml | Self::Xml | Self::Sql)
+    }
+
+    // Tolerant indexing must not turn unsupported syntax into a push rejection.
+    pub fn validates_edits(self) -> bool {
+        matches!(
+            self,
+            Self::Java
+                | Self::Go
+                | Self::Rust
+                | Self::JavaScript
+                | Self::TypeScript
+                | Self::Tsx
+                | Self::Python
+        )
     }
 
     /// Returns the compiled Tree-sitter grammar for this language, if supported.
@@ -62,6 +99,11 @@ impl SupportedLanguage {
             Self::Tsx => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
             Self::JavaScript => Some(tree_sitter_javascript::LANGUAGE.into()),
             Self::Python => Some(tree_sitter_python::LANGUAGE.into()),
+            Self::CSharp => Some(tree_sitter_c_sharp::LANGUAGE.into()),
+            Self::Kotlin => Some(tree_sitter_kotlin_ng::LANGUAGE.into()),
+            Self::Yaml => Some(tree_sitter_yaml::LANGUAGE.into()),
+            Self::Xml => Some(tree_sitter_xml::LANGUAGE_XML.into()),
+            Self::Sql => Some(tree_sitter_sequel::LANGUAGE.into()),
             Self::PlainText => None,
         }
     }

@@ -30,7 +30,7 @@ flowchart LR
 - **Zero working-tree checkouts:** Stores repositories strictly as bare repos (`{project}/{repo}.git`). Concurrent reads across `main`, feature branches, commit SHAs, and PR refs (`pr:123`) never conflict.
 - **Transparent lazy clone & singleflight sync:** No `initialize` endpoint. Concurrent requests for the same repo/ref coalesce into a single upstream `git clone`/`git fetch`, gated by `SYNC_TTL_SECONDS`. Locally available commit SHAs skip ref refreshes. Partial clones may still need blob downloads.
 - **Disk budget & idle LRU eviction:** Enforces `MAX_DISK_BUDGET_BYTES`. Evicts oldest bare repos idle for at least `IDLE_EVICTION_SECONDS` (default 30 min); returns `503 Service Unavailable` with `Retry-After` if all cached repos are actively leased.
-- **`blob_sha`-keyed Tree-sitter cache & `git grep` + Rayon acceleration:** Parses Java, Go, Rust, TypeScript/TSX, JavaScript, and Python in parallel across CPU cores (with seamless plain-text fallback for `.yaml`, `.md`, `.sql`, etc.), pre-filters `/v1/code/usages` natively via `git grep` over packfiles, caches compact `SymbolNode` hierarchies by Git `blob_sha`, and drops raw AST trees immediately.
+- **`blob_sha`-keyed Tree-sitter cache & `git grep` + Rayon acceleration:** Parses Java, Go, Rust, TypeScript/TSX, JavaScript, Python, C#, Kotlin, YAML, XML and SQL in parallel across CPU cores with plain-text fallback for other extensions, pre-filters `/v1/code/usages` natively via `git grep` over packfiles, caches compact `SymbolNode` hierarchies by Git `blob_sha`, and drops raw AST trees immediately.
 - **OpenAPI 3.1 + Native Stateless MCP (`2026-07-28` via `rmcp`):** Download [openapi.json](openapi.json) without starting the server. The file includes all 17 tools with the default contribution prefix. For deployment-specific imports, use the live spec at `/openapi.json`, interactive Scalar docs at `/docs`, and a built-in **stateless Streamable HTTP MCP endpoint** at `POST /mcp` exposing 14 read tools and up to 3 optional write tools directly to MCP clients.
 
 ---
@@ -64,7 +64,16 @@ Pin `resolved_commit` for follow-up reads. When `truncated` is true, narrow the 
 | TypeScript, TSX, JavaScript, JSX | Classes, functions, bindings and exports | Relative imports, re-exports, index files and static require |
 | Python | Classes, methods and functions | Dotted and relative imports, including package initializers |
 | Rust | Modules, types, traits, functions and variants | Identifier-boundary matching on use statements |
+| C# (`.cs`) | Namespaces, types, records, constructors, methods, properties, fields and attributes | Namespace, static and alias using directives |
+| Kotlin (`.kt`, `.kts`) | Classes, objects, functions, properties and type aliases | Explicit Java/Kotlin imports in either direction, aliases and wildcard candidates |
+| YAML (`.yaml`, `.yml`) | Mapping keys, nested paths and sequence items | Text search only |
+| XML (`.xml`, `.csproj`, `.props`, `.targets`, `.wsdl`) | Elements with optional id or name | Text search only |
+| SQL (`.sql`) | DDL tables, columns, views, functions, procedures, triggers and indexes | Text search only |
 | Other text | Line reads and literal or regex search | No AST call-site classification |
+
+Copy `qualified_name` from the outline into `symbol_name` for reads, batch items and history. For example, use `Pay.Service.Read`, `server.ports[0].number`, `config.item[port]` or `pay.users.age`. YAML multi-document paths start with a zero-based document index. A literal dotted key uses bracket notation such as `app["a.b"]`. XML repeated siblings after the first receive numeric suffixes. YAML scalar values and XML text stay out of signatures. Reads return whole source lines, which may contain adjacent values.
+
+Search containers and tables as `struct`, leaf keys and columns as `field`, SQL routines as `function` and indexes as `constant`. Use text search for SQL references and configuration dependencies. Call-site filtering covers programming languages only. Use explicit line ranges for ambiguous overloads outside Java. The five new grammars are best effort, especially for templates, vendor SQL and generated files. No template execution, alias expansion or external entity resolution occurs. Each new index is limited to 2,048 symbols, 48 traversal levels and paths of about 512 bytes. Limit hits set `truncated` in symbol searches and require text or line reads for direct access. Diff annotations may be partial.
 
 Import matches are candidates. Explicit query tokens can broaden path results. Wildcards may be unused, implicit Java references can be absent, and Go modules with the same directory suffix may overlap. Project aliases, dynamic loading, transitive re-exports and runtime dispatch require manual verification. Size limits also restrict coverage.
 
@@ -84,7 +93,7 @@ docker run --rm -p 8080:8080 \
   -e GIT_BASE_URL="https://git.example.com" \
   -e GIT_AUTH_TOKEN="your-pat-token" \
   -v repodex_data:/data \
-  docker.io/bishoku/repodex:v1.2.2
+  docker.io/bishoku/repodex:v1.3.0
 ```
 
 ### Docker Compose
@@ -228,7 +237,7 @@ For follow-up edits use `append_commit`, omit `base_branch` and supply the curre
 | `replace_symbol` | Java qualified `symbol_name` such as `Pay.parse(String)` and complete declaration in `content` |
 | `append_member` | Java class, record or interface `symbol_name` and member declarations together in `content` |
 
-All edits refer to the original snapshot. Overlaps, binary data, symlinks and submodules are rejected. Use at most 50 edits, 20 files and 512 KiB of serialized edits per request. Each file must fit `MAX_FILE_BYTES`. Check `syntax_checked` for files parsed with Tree-sitter or JSON. Other UTF-8 files receive text checks only.
+All edits refer to the original snapshot. Overlaps, binary data, symlinks and submodules are rejected. Use at most 50 edits, 20 files and 512 KiB of serialized edits per request. Each file must fit `MAX_FILE_BYTES`. Check `syntax_checked` for files parsed with Tree-sitter or JSON. The five grammars introduced in v1.3.0 use text checks only for edits so partial parser support cannot block pushes. AST editing remains Java-only.
 
 2. Inspect the pushed diff with `get_code_diff`. Pass the returned `commit_sha` as `source_commit` to `create_pull_request` (`POST /v1/pr/create`) for the same Bitbucket DC repository.
 

@@ -1,3 +1,4 @@
+mod extended;
 pub mod java;
 
 use tree_sitter::{Node, Parser};
@@ -8,6 +9,7 @@ use crate::models::{SymbolKind, SymbolNode};
 /// Compact structural index of a single file, safe to cache in RAM by `blob_sha`.
 #[derive(Debug, Clone)]
 pub struct ParsedFileIndex {
+    pub(crate) incomplete: bool,
     pub java: Option<Box<java::JavaFile>>,
     pub language: String,
     pub total_lines: usize,
@@ -43,6 +45,7 @@ pub(crate) fn index_tree(
     let total_lines = count_lines(source);
     let Some(tree) = tree else {
         return ParsedFileIndex {
+            incomplete: lang.is_ast_supported(),
             java: None,
             language: lang.as_str().to_string(),
             total_lines,
@@ -57,6 +60,7 @@ pub(crate) fn index_tree(
     let mut imports = Vec::new();
     let mut symbols = Vec::new();
 
+    let mut incomplete = false;
     let mut java = None;
     let mut go_packages = Vec::new();
     match lang {
@@ -83,9 +87,11 @@ pub(crate) fn index_tree(
             extract_python(root, bytes, None, &mut symbols);
         }
         SupportedLanguage::PlainText => {}
+        _ => incomplete = extended::extract(lang, root, bytes, &mut imports, &mut symbols),
     }
 
     ParsedFileIndex {
+        incomplete,
         java,
         go_packages,
         language: lang.as_str().to_string(),

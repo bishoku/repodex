@@ -11,7 +11,7 @@ import time
 from urllib.request import urlopen, Request
 
 
-def fixture(root):
+def fixture(root, mixed=False):
     work = root / "work"
     work.mkdir()
 
@@ -26,6 +26,17 @@ def fixture(root):
             f"class File{n} {{\n" +
             "".join(f" int get{i}() {{ return {n}; }}\n" for i in range(12)) + "}\n"
         )
+    # Optional mixed workload adds 300 unique files in each new grammar.
+    if mixed:
+        for n in range(300):
+            for ext, body in (
+                ("cs", f"namespace Pay; class Service{n} {{ public int Read() => {n}; }}"),
+                ("kt", f"package pay\nclass Service{n} {{ fun read() = {n}\n}}\n"),
+                ("yaml", f"app{n}:\n  ports: [80, 443]\n"),
+                ("xml", f'<project><item id="item{n}"/></project>'),
+                ("sql", f"CREATE TABLE t{n} (id INT, name TEXT);"),
+            ):
+                (work / f"mixed{n}.{ext}").write_text(body)
     (work / "large.txt").write_text("first line\n" * 50000)
     git("add", ".")
     git("commit", "-qm", "base")
@@ -94,11 +105,12 @@ def run(binary, root, sha):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        sys.exit("Usage: python3 scripts/benchmark.py BINARY [BINARY ...]")
+    binaries = [arg for arg in sys.argv[1:] if arg != "--mixed"]
+    if not binaries:
+        sys.exit("Usage: python3 scripts/benchmark.py [--mixed] BINARY [BINARY ...]")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        sha = fixture(root)
+        sha = fixture(root, mixed="--mixed" in sys.argv)
         for iteration in range(5):
-            for binary in sys.argv[1:][::1 if iteration % 2 == 0 else -1]:
+            for binary in binaries[::1 if iteration % 2 == 0 else -1]:
                 print(json.dumps({"binary": binary, **run(binary, root, sha)}), flush=True)

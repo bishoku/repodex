@@ -208,7 +208,7 @@ def run_reconciliation(batch_id: str) -> bool:
 "#,
     );
 
-    // Plain text / YAML file (fallback)
+    // YAML configuration
     write_repo_file(
         work_dir.path(),
         "config/app.yaml",
@@ -542,13 +542,13 @@ async fn test_outline_across_languages_and_symbol_read() {
         .iter()
         .any(|a| a == "@Transactional"));
 
-    // Go, Rust, TypeScript, Python, and plain-text YAML outlines
+    // Go, Rust, TypeScript, Python, and YAML outlines
     for (path, expected_lang, expected_sym) in [
         ("pkg/ledger/ledger.go", "go", "Ledger.RecordEntry"),
         ("crates/engine/src/risk.rs", "rust", "RiskEngine"),
         ("web/src/client.ts", "typescript", "PaymentClient"),
         ("scripts/reconcile.py", "python", "Reconciler"),
-        ("config/app.yaml", "text", ""),
+        ("config/app.yaml", "yaml", "service.currency"),
     ] {
         let (st, _, out) = send_json(
             &app,
@@ -614,7 +614,7 @@ async fn test_outline_across_languages_and_symbol_read() {
         .unwrap()
         .contains("PaymentService.charge"));
 
-    // Plain-text line-range read on YAML fallback file
+    // Line reads remain available on indexed YAML files
     let (st, _, yaml_read) = send_json(
         &app,
         "POST",
@@ -2482,4 +2482,105 @@ fi
             assert!(!res.to_string().contains("private-hook-detail"));
         }
     }
+}
+
+#[tokio::test]
+async fn extended_languages_share_symbol_read_history_search_batch_and_diff() {
+    let upstream = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let work = TempDir::new().unwrap();
+    let files = [
+        (
+            "A.cs",
+            "csharp",
+            "Pay.A.Read",
+            "namespace Pay;\nclass A {\n public int Read() => 42;\n}\n",
+        ),
+        (
+            "B.kt",
+            "kotlin",
+            "pay.B.getCount",
+            "package pay\nclass B {\n fun getCount() = 42\n}\n",
+        ),
+        (
+            "app.yaml",
+            "yaml",
+            "server.ports[0].number",
+            "server:\n  ports:\n    - number: 42\n",
+        ),
+        (
+            "app.xml",
+            "xml",
+            "config.item[port]",
+            "<config>\n<item id=\"port\">42</item>\n</config>\n",
+        ),
+        (
+            "db.sql",
+            "sql",
+            "pay.users.age",
+            "CREATE TABLE pay.users (\n age INT DEFAULT 42\n);\n",
+        ),
+    ];
+    run_git(work.path(), &["init", "-b", "main"]);
+    for val in ["41", "42"] {
+        for (path, _, _, source) in files {
+            write_repo_file(work.path(), path, &source.replace("42", val));
+        }
+        run_git(work.path(), &["add", "."]);
+        run_git(work.path(), &["commit", "-m", val]);
+    }
+    let sha = run_git(work.path(), &["rev-parse", "HEAD"]);
+    run_git(
+        upstream.path(),
+        &[
+            "clone",
+            "--bare",
+            work.path().to_str().unwrap(),
+            "scm/PAY/demo.git",
+        ],
+    );
+    let app = build_router(AppState::new(test_config(upstream.path(), data.path())).unwrap());
+    let call = async |op: &str, mut args: Value| {
+        args["project_key"] = json!("PAY");
+        args["repo_slug"] = json!("demo");
+        let (status, _, result) =
+            send_json(&app, "POST", &format!("/v1/code/{op}"), Some(args), None).await;
+        assert_eq!(status, StatusCode::OK, "{op}: {result}");
+        result
+    };
+    let diff = call("diff", json!({"head_ref":sha,"context_lines":0})).await;
+    let mut items = vec![];
+    for (path, lang, name, _) in files {
+        let args = json!({"path":path,"symbol_name":name});
+        let outline = call("outline", json!({"path":path})).await;
+        assert_eq!(outline["language"], lang);
+        assert!(outline.to_string().contains(name), "{outline}");
+        let search = call("symbols", json!({"query":name,"match_mode":"exact"})).await;
+        assert_eq!(search["matches"][0]["qualified_name"], name, "{search}");
+        assert!(call("read", args.clone()).await["content"]
+            .as_str()
+            .unwrap()
+            .contains("42"));
+        assert_eq!(call("history", args.clone()).await["symbol_matched"], name);
+        let file = diff["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == path)
+            .unwrap();
+        assert!(
+            file["affected_symbols"].to_string().contains(name),
+            "{file}"
+        );
+        items.push(args);
+    }
+    let batch = call("read_batch", json!({"items":items})).await;
+    assert!(
+        batch["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["ok"] == true),
+        "{batch}"
+    );
 }

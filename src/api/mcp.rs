@@ -29,7 +29,7 @@ const PLAYBOOK_URI: &str = "repodex://playbook/workflows";
 const SERVER_INSTRUCTIONS: &str = r#"repodex is a stateless Git & Tree-sitter code intelligence server for remote repositories (optimized for Bitbucket Data Center). Follow these rules to maximize accuracy while minimizing token usage and latency:
 
 1. PIN COMMITS: Replicas can resolve moving refs differently. For each repository, reuse the first `resolved_commit` as `git_ref` on every follow-up read, including parallel calls. Use the full 40-character SHA.
-2. NEVER DUMP WHOLE FILES BLINDLY: Call `get_file_outline` first to inspect classes, functions, signatures, and line ranges (~90% fewer tokens). Then read only what you need.
+2. Use outline qualified_name for C#, Kotlin, YAML paths, XML elements and SQL DDL. Check templates and dialect-specific syntax by line. NEVER DUMP WHOLE FILES BLINDLY: Call `get_file_outline` first to inspect classes, functions, signatures, and line ranges (~90% fewer tokens). Then read only what you need.
 3. BATCH READS: When reading multiple symbols or file segments, use `read_code_batch` (up to 20 items in one call) instead of repeated `read_code_segment` calls.
 4. PR REVIEW WORKFLOW:
    - Unknown PR? Call `list_pull_requests` (and `list_projects` / `list_repositories` if repo coordinates are unknown).
@@ -71,6 +71,9 @@ const PLAYBOOK_MARKDOWN: &str = r#"# repodex Agent Playbook
 2. `get_directory_tree(max_depth: 4)` to map the repository layout. Pass its `resolved_commit` as `git_ref` in steps 3 and 4.
 3. `search_symbols(query, kinds: ["class", "interface", "struct", "function"])` to locate entry points without comment/string noise.
 4. `get_file_outline(path)` to inspect structure before `read_code_batch`.
+
+### 4. Configuration and schema review
+Use `get_file_outline` and copy the exact qualified_name into symbol_name. YAML sequence indices start at zero. XML selectors can include id or name. Search containers and SQL tables as struct, leaves and columns as field. Fall back to line reads and text search for partial indexes, templates and vendor SQL. Verify C# namespace and Java/Kotlin import candidates against source. Use generic edits outside Java.
 
 ## Error Handling Hints
 - `SYMBOL_NOT_FOUND` / `PATH_NOT_FOUND`: Check the `suggestion` field for closest Levenshtein matches or call `get_file_outline` / `get_directory_tree`.

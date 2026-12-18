@@ -41,7 +41,7 @@ fn relative(importer: &str, spec: &str) -> Option<String> {
 impl Target {
     pub fn new(path: &str, index: &ParsedFileIndex) -> Self {
         let package = index.java.as_ref().and_then(|j| j.package.clone());
-        let types = package
+        let mut types: Vec<String> = package
             .iter()
             .flat_map(|p| {
                 index
@@ -50,12 +50,25 @@ impl Target {
                     .map(move |sym| format!("{p}.{}", sym.name))
             })
             .collect();
+        if matches!(Lang::from_path(path), Lang::Kotlin | Lang::CSharp) {
+            types.extend(index.symbols.iter().map(|s| s.qualified_name.clone()));
+        }
         Self {
             path: path.into(),
             lang: Lang::from_path(path),
             package,
             types,
         }
+    }
+
+    pub(crate) fn can_import(&self, lang: Lang) -> bool {
+        self.lang == Lang::PlainText
+            || self.lang == lang
+            || (web(self.lang) && web(lang))
+            || matches!(
+                (self.lang, lang),
+                (Lang::Java, Lang::Kotlin) | (Lang::Kotlin, Lang::Java)
+            )
     }
 
     // None means the available facts cannot disambiguate the import.
@@ -90,6 +103,42 @@ impl Target {
         }
         if self.lang == Lang::PlainText {
             return None; // e.g. JS imports of JSON assets
+        }
+        if self.lang == Lang::CSharp && lang == Lang::CSharp {
+            let path = statement
+                .trim_end_matches(';')
+                .trim_start_matches("global ")
+                .trim_start_matches("using ")
+                .trim_start_matches("static ")
+                .split('=')
+                .next_back()?
+                .trim()
+                .trim_start_matches("global::");
+            return Some(
+                self.types
+                    .iter()
+                    .any(|t| t == path || t.rsplit_once('.').is_some_and(|(ns, _)| ns == path)),
+            );
+        }
+        if matches!(
+            (self.lang, lang),
+            (Lang::Kotlin, Lang::Java | Lang::Kotlin) | (Lang::Java, Lang::Kotlin)
+        ) {
+            let path = statement
+                .trim_start_matches("import ")
+                .trim_start_matches("static ")
+                .trim_end_matches(';')
+                .split_whitespace()
+                .next()?;
+            return Some(self.types.iter().any(|t| {
+                t == path
+                    || path
+                        .strip_prefix(t)
+                        .is_some_and(|rest| rest.starts_with('.'))
+                    || path
+                        .strip_suffix(".*")
+                        .is_some_and(|ns| t.rsplit_once('.').is_some_and(|(p, _)| p == ns))
+            }));
         }
         if lang != self.lang {
             return Some(false);
@@ -218,6 +267,50 @@ mod tests {
             &derive_import_tokens(path, &file.symbols),
         )
         .len()
+    }
+
+    #[test]
+    fn jvm_and_csharp_candidates() {
+        assert_eq!(
+            hits(
+                "X.java",
+                "package pay; public class X {}",
+                "Y.kt",
+                "import pay.X as Z\nclass Y",
+                None
+            ),
+            1
+        );
+        assert_eq!(
+            hits(
+                "X.kt",
+                "package pay\nclass X",
+                "Y.java",
+                "import pay.X; class Y {}",
+                None
+            ),
+            1
+        );
+        assert_eq!(
+            hits(
+                "X.kt",
+                "package pay\nclass X",
+                "Y.kt",
+                "import other.X\nclass Y",
+                None
+            ),
+            0
+        );
+        assert_eq!(
+            hits(
+                "X.cs",
+                "namespace Pay; class X {}",
+                "Y.cs",
+                "using Pay; using static Pay.X; using Alias = Pay.X; using Other;",
+                None
+            ),
+            3
+        );
     }
 
     #[test]

@@ -18,3 +18,16 @@ One temporary Git upstream contains 1,500 Java files with 18,000 methods and a 5
 | Server RSS at end of workload | 40,688 KiB | 34,960 KiB |
 
 Timings include HTTP and JSON decoding. Small differences in cold scans and diffs can reflect run-to-run noise. RSS is a single post-workload sample per process and excludes Git children. Peak usage can be higher, particularly for large diffs or concurrent scans. These synthetic local results do not predict Bitbucket network latency or cluster throughput.
+
+## v1.3.0 language coverage
+
+Repeat the procedure above with v1.2.2 and v1.3.0 release builds on the same machine. Run a second pass with `python3 scripts/benchmark.py --mixed /path/to/v1.2.2 /path/to/v1.3.0`. The mixed fixture adds 300 unique files per new grammar to the original Java workload while keeping the same 18,000 symbol matches. Only v1.3.0 indexes those extra 1,500 files. Measurements below are local medians over five alternating runs.
+
+| Fixture | Version | Cold search (ms) | Warm search (ms) | Usages (ms) | Diff (ms) | Batch (ms) | RSS (KiB) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Java | v1.2.2 | 46.91 | 11.97 | 37.76 | 40.65 | 29.98 | 35952 |
+| Java | v1.3.0 | 42.76 | 11.53 | 36.37 | 40.48 | 28.02 | 35424 |
+| Mixed | v1.2.2 | 43.22 | 11.27 | 44.74 | 37.21 | 25.94 | 35792 |
+| Mixed | v1.3.0 | 48.06 | 11.53 | 42.4 | 38.63 | 28.05 | 44480 |
+
+The additional grammars increase the local release executable from about 20 to 42 MiB. These small fixtures measure the cost of broader indexing. Large SQL migrations and deeply nested configuration files may have different memory profiles.

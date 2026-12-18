@@ -337,7 +337,7 @@ pub(super) fn apply(
     if json && serde_json::from_str::<serde_json::Value>(&result).is_err() {
         return Err(invalid_syntax(path));
     }
-    if lang.is_ast_supported() {
+    if lang.validates_edits() {
         let tree = outline::parse_tree(lang, &result).ok_or_else(|| invalid_syntax(path))?;
         if tree.root_node().has_error() {
             return Err(invalid_syntax(path));
@@ -355,13 +355,24 @@ pub(super) fn apply(
             }
         }
     }
-    Ok((result, json || lang.is_ast_supported()))
+    Ok((result, json || lang.validates_edits()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn tolerant_grammars_do_not_gate_text_edits() {
+        for path in ["app.yaml", "a.xml", "vendor.sql", "A.cs", "main.kts"] {
+            let edit: FileChange = serde_json::from_value(
+                json!({"path":path,"operation":"create_file","content":"{{ .Values.x }}"}),
+            )
+            .unwrap();
+            assert!(!apply(path, None, &[&edit], 1024).unwrap().1);
+        }
+    }
 
     #[test]
     fn refuse_unsafe_paths_or_mixed_edit_fields() {

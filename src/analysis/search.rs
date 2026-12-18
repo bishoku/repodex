@@ -10,13 +10,17 @@ use crate::models::{MatchMode, SymbolKind, SymbolNode, UsageMatch, UsageScopeFil
 
 /// Flatten a hierarchical `SymbolNode` tree into a linear list in source order.
 pub fn flatten_symbols(symbols: &[SymbolNode]) -> Vec<&SymbolNode> {
-    let mut flat = Vec::new();
-    for sym in symbols {
-        flat.push(sym);
-        if !sym.children.is_empty() {
-            flat.extend(flatten_symbols(&sym.children));
+    fn append<'a>(nodes: &'a [SymbolNode], flat: &mut Vec<&'a SymbolNode>) {
+        flat.reserve(nodes.len());
+        for node in nodes {
+            flat.push(node);
+            if !node.children.is_empty() {
+                append(&node.children, flat);
+            }
         }
     }
+    let mut flat = Vec::new();
+    append(symbols, &mut flat);
     flat
 }
 
@@ -72,6 +76,11 @@ pub(crate) fn resolve_symbol<'a>(
     index: &'a ParsedFileIndex,
     query: &str,
 ) -> crate::error::AppResult<Option<&'a SymbolNode>> {
+    if index.incomplete {
+        return Err(crate::error::AppError::invalid_input(
+            "Structural index limit reached. Use line ranges or text search for this file.",
+        ));
+    }
     let selector = SymbolQuery::new(query);
     let q = selector.in_file(index);
     let mut best = u8::MAX;
@@ -105,7 +114,13 @@ pub(crate) fn resolve_symbol<'a>(
             hits.push(sym);
         }
     }
-    if hits.len() > 1 && hits.iter().any(|s| s.java_method.is_some()) {
+    if hits.len() > 1
+        && (hits.iter().any(|s| s.java_method.is_some())
+            || matches!(
+                index.language.as_str(),
+                "csharp" | "kotlin" | "yaml" | "xml" | "sql"
+            ))
+    {
         let options = hits
             .iter()
             .take(8)
@@ -120,7 +135,7 @@ pub(crate) fn resolve_symbol<'a>(
         return Err(crate::error::AppError::InvalidInput {
             message: format!("Multiple definitions match '{query}'."),
             suggestion: Some(format!(
-                "Specify a signature or line range. Candidates include {}",
+                "Specify a qualified name, Java signature or line range. Candidates include {}",
                 options.join(", ")
             )),
         });
@@ -484,14 +499,24 @@ fn call_target(call: Node<'_>) -> Option<Node<'_>> {
     let field = match call.kind() {
         "method_invocation" => "name",
         "object_creation_expression" => "type",
-        "call_expression" | "call" => "function",
+        "call_expression" | "call" | "invocation_expression" => "function",
         "new_expression" => "constructor",
         "macro_invocation" => "macro",
         _ => return None,
     };
-    let mut target = call.child_by_field_name(field)?;
+    let mut target = call.child_by_field_name(field).or_else(|| {
+        (call.kind() == "call_expression")
+            .then(|| call.named_child(0))
+            .flatten()
+    })?;
     loop {
         target = match target.kind() {
+            "member_access_expression" | "generic_name" => target
+                .child_by_field_name("name")
+                .or_else(|| target.named_child(0))?,
+            "navigation_expression" => {
+                target.named_child(target.named_child_count().checked_sub(1)?)?
+            }
             "member_expression" => target.child_by_field_name("property")?,
             "selector_expression" | "field_expression" => target.child_by_field_name("field")?,
             "attribute" => target.child_by_field_name("attribute")?,
@@ -516,6 +541,12 @@ fn is_comment_or_string_kind(kind: &str) -> bool {
     matches!(
         kind,
         "comment"
+            | "Comment"
+            | "multiline_comment"
+            | "literal"
+            | "verbatim_string_literal"
+            | "multiline_string_literal"
+            | "interpolated_string_expression"
             | "line_comment"
             | "block_comment"
             | "string"
@@ -688,6 +719,30 @@ mod tests {
     }
 
     #[test]
+    fn code_only_ignores_comments_in_new_grammars() {
+        let cache = SymbolCache::new(10);
+        let query = UsageQuery {
+            regex: &Regex::new("charge").unwrap(),
+            is_regex: false,
+            scope: UsageScopeFilter::CodeOnly,
+            limit: 3,
+        };
+        for (path, source) in [
+            ("a.cs", "// charge\nclass charge {}"),
+            ("a.kt", "// charge\nclass charge"),
+            ("a.sql", "-- charge\nCREATE TABLE charge (id INT);"),
+            ("a.yml", "# charge\ncharge: true"),
+            ("a.xml", "<!-- charge -->\n<charge/>"),
+        ] {
+            assert_eq!(
+                query.scan(&cache, path, path, source).unwrap().lines,
+                [2],
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
     fn only_terminal_callees_match_across_grammars() {
         let cache = SymbolCache::new(32);
         let query = UsageQuery {
@@ -698,6 +753,8 @@ mod tests {
         };
         for (path, source) in [
             ("a.java", "class C { void f(){ obj.charge(); } }"),
+            ("a.cs", "class C { void f(){obj.charge();} }"),
+            ("a.kt", "fun f(){obj.charge()}"),
             ("a.go", "package p\nfunc f(){ obj.charge() }"),
             ("a.rs", "fn f(){ obj.charge(); }"),
             ("a.ts", "obj.charge<T>()"),
