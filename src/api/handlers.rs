@@ -187,7 +187,7 @@ pub async fn exec_directory_tree(state: &AppState, req: TreeRequest) -> AppResul
 
 /// Extract a token-saving Tree-sitter AST outline of a file (imports and symbol hierarchy with bodies stripped).
 ///
-/// Use before reading unfamiliar files. Choose exact line ranges for ambiguous Java overloads. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
+/// Use before reading unfamiliar files. Reuse qualified_name for C#, Kotlin, YAML paths, XML elements and SQL DDL. Choose exact line ranges for ambiguous Java overloads. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
 #[utoipa::path(
     post,
     path = "/v1/code/outline",
@@ -242,6 +242,11 @@ pub async fn exec_file_outline(
             })?
     };
 
+    if index.incomplete {
+        return Err(AppError::invalid_input(
+            "Structural index limit reached. Use line ranges or text search for this file.",
+        ));
+    }
     Ok(OutlineResponse {
         resolved_commit: resolved.resolved_commit,
         path,
@@ -585,7 +590,7 @@ impl ScanEntry {
 
 /// Search AST symbol definitions across all supported source files in the repository, ignoring comments and strings.
 ///
-/// Use exact for known names, substring for discovery. For Java overloads, reuse the returned line range or specify parameter types. Narrow truncated results with kinds or path_glob. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
+/// Search YAML/XML containers and SQL tables as struct, keys and columns as field. Use exact for known names, substring for discovery. For Java overloads, reuse the returned line range or specify parameter types. Narrow truncated results with kinds or path_glob. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
 #[utoipa::path(
     post,
     path = "/v1/code/symbols",
@@ -649,7 +654,7 @@ pub async fn exec_search_symbols(
     let kinds = req.kinds.clone();
     let match_mode = req.match_mode;
 
-    let (total_matches, matches) = tokio::task::spawn_blocking(move || {
+    let (total_matches, matches, incomplete) = tokio::task::spawn_blocking(move || {
         let selector = search::SymbolQuery::new(&query);
         let indexing = crate::timing::Timer::start("symbols.index");
         let indexed: Vec<_> = candidate_entries
@@ -695,7 +700,11 @@ pub async fn exec_search_symbols(
                 end_line: sym.end_line,
             })
             .collect();
-        (total, matches)
+        (
+            total,
+            matches,
+            indexed.iter().any(|(_, idx)| idx.incomplete),
+        )
     })
     .await
     .map_err(|e| AppError::Internal {
@@ -710,7 +719,7 @@ pub async fn exec_search_symbols(
     Ok(SymbolSearchResponse {
         resolved_commit: resolved.resolved_commit,
         total_matches,
-        truncated: total_matches > limit,
+        truncated: incomplete || total_matches > limit,
         matches,
     })
 }
@@ -804,7 +813,7 @@ pub async fn exec_find_code_usages(
             if matches!(
                 req.scope_filter,
                 crate::models::UsageScopeFilter::CallSitesOnly
-            ) && !SupportedLanguage::from_path(&e.path).is_ast_supported()
+            ) && !SupportedLanguage::from_path(&e.path).supports_calls()
             {
                 return false;
             }
@@ -1282,7 +1291,7 @@ pub async fn exec_code_history(
 
 /// Find files whose import/use statements reference a target file, module, or symbol.
 ///
-/// Import matching is heuristic. Pass path for module context or query for token search. Verify candidates and use find_code_usages for implicit references. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
+/// Import matching is heuristic. Includes C# using directives and Java/Kotlin imports. Excludes SQL, XML and YAML dependency resolution. Pass path for module context or query for token search. Verify candidates and use find_code_usages for implicit references. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
 #[utoipa::path(
     post,
     path = "/v1/code/dependents",
@@ -1379,7 +1388,9 @@ pub async fn exec_find_file_dependents(
             if target_path.as_deref() == Some(e.path.as_str()) {
                 return false;
             }
-            SupportedLanguage::from_path(&e.path).is_ast_supported()
+            let lang = SupportedLanguage::from_path(&e.path);
+            lang.supports_imports()
+                && (explicit_query.is_some() || target.as_ref().is_none_or(|t| t.can_import(lang)))
                 && e.size_bytes.map(|s| s <= max_bytes).unwrap_or(true)
                 && match_optional_glob(glob_matcher.as_ref(), &e.path)
         })
