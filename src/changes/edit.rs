@@ -364,6 +364,33 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn java_edits_validate_declarations_even_with_malformed_jdbc_sql() {
+        let code = r#"import org.springframework.jdbc.core.JdbcTemplate;
+class Dao {
+ JdbcTemplate db;
+ void run() {
+  db.execute("SELECT * FROM broken WHERE (");
+  db.execute("DELETE FROM logs");
+ }
+}"#;
+        let replace = |name| {
+            let edit: FileChange = serde_json::from_value(json!({
+                "path":"Dao.java", "operation":"replace_symbol", "symbol_name":name,
+                "content":"void run() {}"
+            }))
+            .unwrap();
+            apply("Dao.java", Some(code), &[&edit], 1024)
+        };
+        assert!(replace("Dao.run.SQL.DELETE[0]").is_err());
+        assert!(replace("Dao.run").unwrap().0.contains("void run() {}"));
+        let edit: FileChange = serde_json::from_value(json!({
+            "path":"Dao.java", "operation":"replace_text", "old_text":"logs", "new_text":"events"
+        }))
+        .unwrap();
+        assert!(apply("Dao.java", Some(code), &[&edit], 1024).unwrap().1);
+    }
+
+    #[test]
     fn tolerant_grammars_do_not_gate_text_edits() {
         for path in ["app.yaml", "a.xml", "vendor.sql", "A.cs", "main.kts"] {
             let edit: FileChange = serde_json::from_value(

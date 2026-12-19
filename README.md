@@ -93,6 +93,8 @@ Use `find_file_dependents` with a DDL path, entity path or table name such as `p
 - Check `matched_imports` for Java imports, JPA table and relationship mappings, native SQL reads/writes and JPQL candidates. Query `pay.orders.order_id` for explicit column bindings and simple JPQL property uses. Field and getter annotations from javax and jakarta are supported, including Id, Column, JoinColumn, JoinTable, Transient and the four basic relationship types. Inspect annotations for precision, scale and nullability. Only explicit table names establish database mappings.
 - Use `get_file_outline` or search for `SELECT` with `kinds: ["function"]`. Copy the exact selector into reads, batch requests and history. Examples include `Repo.find.SQL.SELECT[0]` and `Repo.find.JPQL.SELECT[0]`. Embedded symbols point at Java lines, including delimiters and adjacent code. An identifier backed by a local class constant points to its initializer. Edit the owning Java declaration or text, not the query selector.
 - Static query candidates include Spring Data `@Query`, `@NativeQuery`, count queries, named JPA queries including containers and calls named `createNativeQuery` or `createQuery`. String literals, text blocks, literal concatenation and bounded same-class constant references are supported. SQL bind markers are normalized only during analysis. Source annotations and line reads can contain literal values.
+- JDBC candidates require a declared receiver type from an import or fully qualified name. Supported calls include Spring `JdbcTemplate` / `JdbcOperations` and their named-parameter equivalents (query variants, update, batchUpdate, execute), `JdbcClient.sql`, `java.sql.Connection.prepareStatement` and `java.sql.Statement` execute variants and addBatch. Inspect `JDBC READ SELECT pay.orders Dao.find` in `matched_imports` and read `Dao.find.SQL.SELECT[0]` alongside its method.
+- JDBC and JPA calls can reference static local String or var initializers. A reassignment anywhere in the method excludes that local. Plain JdbcTemplate batches also accept static String arrays or multiple SQL arguments. Each statement is analyzed independently. Malformed JDBC statements, callbacks without explicit SQL, dynamic fragments and cross-file constants may be absent. Use text search to check omissions.
 - JPQL/HQL analysis covers basic SELECT/FROM, UPDATE, DELETE and direct association joins including JOIN FETCH. Verify candidates against source. No classpath or receiver type inference, naming strategy execution, dynamic SQL, SpEL evaluation, Criteria API or runtime SQL generation. Unsupported expressions may be absent. Up to 256 queries, 64 KiB per expression and 512 KiB of analyzed query text per Java file. Use text search for missed references.
 
 ### Freshness and diagnostics
@@ -111,7 +113,7 @@ docker run --rm -p 8080:8080 \
   -e GIT_BASE_URL="https://git.example.com" \
   -e GIT_AUTH_TOKEN="your-pat-token" \
   -v repodex_data:/data \
-  docker.io/bishoku/repodex:v1.5.0
+  docker.io/bishoku/repodex:v1.6.0
 ```
 
 ### Docker Compose

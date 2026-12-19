@@ -29,7 +29,7 @@ const PLAYBOOK_URI: &str = "repodex://playbook/workflows";
 const SERVER_INSTRUCTIONS: &str = r#"repodex is a stateless Git & Tree-sitter code intelligence server for remote repositories (optimized for Bitbucket Data Center). Follow these rules to maximize accuracy while minimizing token usage and latency:
 
 1. PIN COMMITS: Replicas can resolve moving refs differently. For each repository, reuse the first `resolved_commit` as `git_ref` on every follow-up read, including parallel calls. Use the full 40-character SHA.
-2. Use outline qualified_name for C#, Kotlin, YAML paths, XML elements and SQL DDL or DML. Check SQL table reads, writes and Java persistence mappings with find_file_dependents. Check templates and dialect-specific syntax by line. NEVER DUMP WHOLE FILES BLINDLY: Call `get_file_outline` first to inspect classes, functions, signatures, and line ranges (~90% fewer tokens). Then read only what you need.
+2. Use outline qualified_name for C#, Kotlin, YAML paths, XML elements and SQL DDL or DML. Check SQL table reads, writes and Java JPA and JDBC references with find_file_dependents. Check templates and dialect-specific syntax by line. NEVER DUMP WHOLE FILES BLINDLY: Call `get_file_outline` first to inspect classes, functions, signatures, and line ranges (~90% fewer tokens). Then read only what you need.
 3. BATCH READS: When reading multiple symbols or file segments, use `read_code_batch` (up to 20 items in one call) instead of repeated `read_code_segment` calls.
 4. PR REVIEW WORKFLOW:
    - Unknown PR? Call `list_pull_requests` (and `list_projects` / `list_repositories` if repo coordinates are unknown).
@@ -79,7 +79,7 @@ Use `get_file_outline` and copy the exact qualified_name into symbol_name. YAML 
 Search for UPDATE, DELETE, INSERT, MERGE or SELECT with kinds=["function"]. Copy the exact selector (e.g. pay.orders.UPDATE[0]) from the same commit. Inspect the entire statement including CTEs and WHERE. Read grouped VALUES inserts in line ranges. For each table use find_file_dependents(query) across SQL and Java and verify READ/WRITE candidates. Check changed predicates, join cardinality, NULL handling, column order, transaction boundaries and migration history. Confirm runtime assumptions separately. No SQL is executed.
 
 ### 6. Java persistence review
-Inspect the entity, repository and migration at the same commit. Use find_file_dependents with a table name or entity path and omit path_glob for cross-language matches. Verify JPA TABLE, JPQL and NATIVE_SQL candidates against @Table, @Column, @JoinColumn and the source. For column changes try schema.table.column. Read exact outline selectors such as Repo.find.SQL.SELECT[0] or Repo.find.JPQL.SELECT[0] alongside their Java method. Check countQuery, parameter binding, joins and tenant filters. Query symbols are read-only selectors. Edit Java declarations or text. Dynamic expressions, custom naming and runtime rewrites need manual verification.
+Inspect the entity, repository and migration at the same commit. Use find_file_dependents with a table name or entity path and omit path_glob for cross-language matches. Verify JPA TABLE, JPQL, NATIVE_SQL and JDBC candidates against @Table, @Column, @JoinColumn and the source. For column changes try schema.table.column. Read exact outline selectors such as Repo.find.SQL.SELECT[0] or Repo.find.JPQL.SELECT[0] alongside their Java method. For JdbcTemplate, JdbcClient and java.sql calls, verify the receiver and inspect the call site as well as the SQL initializer. Use text search for dynamic or unparsed SQL. Check countQuery, parameter binding, joins and tenant filters. Query symbols are read-only selectors. Edit Java declarations or text. Dynamic expressions, custom naming and runtime rewrites need manual verification.
 
 ## Error Handling Hints
 - `SYMBOL_NOT_FOUND` / `PATH_NOT_FOUND`: Check the `suggestion` field for closest Levenshtein matches or call `get_file_outline` / `get_directory_tree`.
@@ -606,7 +606,7 @@ impl ServerHandler for RepodexMcpServer {
                     "Perform a change-impact analysis for `{target}` in {project}/{repo}{git_ref_note}:\n\
                      1. Locate the symbol or file via `search_symbols` / `get_file_outline` and reuse the full `resolved_commit` SHA as `git_ref` in every subsequent call.\n\
                      2. Find all invocation sites with `find_code_usages(scope_filter: \"call_sites_only\")` and non-comment references with `code_only`.\n\
-                     3. Discover imports and JPA/SQL candidates with `find_file_dependents`.\n\
+                     3. Discover imports and JPA/JDBC/SQL candidates with `find_file_dependents`.\n\
                      4. Inspect recent commit rationale with `get_code_history`.\n\
                      5. Summarize blast radius, affected callers/files, and safe refactoring steps with exact `file:line` references."
                 );

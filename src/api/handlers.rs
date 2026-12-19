@@ -187,7 +187,7 @@ pub async fn exec_directory_tree(state: &AppState, req: TreeRequest) -> AppResul
 
 /// Extract a token-saving Tree-sitter AST outline of a file (imports and symbol hierarchy with bodies stripped).
 ///
-/// Use before reading unfamiliar files. Reuse qualified_name for C#, Kotlin, YAML paths, XML elements and SQL DDL or DML. SQL imports summarize table reads and writes. Java query selectors include SQL or JPQL and refer to Java source lines. Choose exact line ranges for ambiguous Java overloads. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
+/// Use before reading unfamiliar files. Reuse qualified_name for C#, Kotlin, YAML paths, XML elements and SQL DDL or DML. SQL imports summarize table reads and writes. Java query selectors include SQL (JDBC or native) or JPQL and refer to Java source lines. Choose exact line ranges for ambiguous Java overloads. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
 #[utoipa::path(
     post,
     path = "/v1/code/outline",
@@ -1298,7 +1298,7 @@ pub async fn exec_code_history(
 
 /// Find files whose import/use statements reference a target file, module, or symbol.
 ///
-/// Import matching is heuristic. Includes C# using directives and Java/Kotlin imports. Use a SQL definition path, Java entity path or table query. Omit path_glob for cross-language results. Check JPA, NATIVE_SQL and JPQL candidates against the declarations. Inspect READ and WRITE candidates in matched_imports. Excludes XML and YAML dependency resolution. Pass path for module context or query for token search. Verify candidates and use find_code_usages for implicit references. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
+/// Import matching is heuristic. Includes C# using directives and Java/Kotlin imports. Use a SQL definition path, Java entity path or table query. Omit path_glob for cross-language results. Check JPA, JDBC, NATIVE_SQL and JPQL candidates against the declarations. Inspect READ and WRITE candidates in matched_imports. Excludes XML and YAML dependency resolution. Pass path for module context or query for token search. Verify candidates and use find_code_usages for implicit references. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
 #[utoipa::path(
     post,
     path = "/v1/code/dependents",
