@@ -2520,6 +2520,30 @@ async fn extended_languages_share_symbol_read_history_search_batch_and_diff() {
             "pay.users.age",
             "CREATE TABLE pay.users (\n age INT DEFAULT 42\n);\n",
         ),
+        (
+            "updates.sql",
+            "sql",
+            "pay.users.UPDATE[0]",
+            "UPDATE pay.users\nSET age = 1\nWHERE age = 42;\n",
+        ),
+        (
+            "report.sql",
+            "sql",
+            "pay.users.SELECT[0]",
+            "WITH picked AS (SELECT * FROM pay.users)\nSELECT * FROM picked\nWHERE age > 42;\n",
+        ),
+        (
+            "archive.sql",
+            "sql",
+            "audit.users.INSERT[0]",
+            "INSERT INTO audit.users(age)\nSELECT age FROM pay.users WHERE age = 42;\n",
+        ),
+        (
+            "remove.sql",
+            "sql",
+            "other.users.DELETE[0]",
+            "DELETE FROM other.users\nWHERE age = 42;\n",
+        ),
     ];
     run_git(work.path(), &["init", "-b", "main"]);
     for val in ["41", "42"] {
@@ -2549,6 +2573,27 @@ async fn extended_languages_share_symbol_read_history_search_batch_and_diff() {
         result
     };
     let diff = call("diff", json!({"head_ref":sha,"context_lines":0})).await;
+    let deps = call("dependents", json!({"path":"db.sql"})).await;
+    assert_eq!(deps["matched_tokens"], json!(["pay.users"]));
+    assert_eq!(deps["total_dependents"], 3, "{deps}");
+    assert_eq!(
+        deps["dependents"][2]["matched_imports"],
+        json!(["WRITE UPDATE pay.users"])
+    );
+    let by_query = call(
+        "dependents",
+        json!({"query":"PAY.USERS","path_glob":"**/*.sql"}),
+    )
+    .await;
+    assert_eq!(deps["dependents"], by_query["dependents"]);
+    let all = call(
+        "dependents",
+        json!({"query":"users","path_glob":"**/*.sql"}),
+    )
+    .await;
+    assert_eq!(all["total_dependents"], 4, "{all}");
+    let aliases = call("dependents", json!({"query":"picked"})).await;
+    assert_eq!(aliases["total_dependents"], 0);
     let mut items = vec![];
     for (path, lang, name, _) in files {
         let args = json!({"path":path,"symbol_name":name});

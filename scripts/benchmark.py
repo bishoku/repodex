@@ -11,7 +11,7 @@ import time
 from urllib.request import urlopen, Request
 
 
-def fixture(root, mixed=False):
+def fixture(root, mixed=False, sql=False):
     work = root / "work"
     work.mkdir()
 
@@ -37,6 +37,15 @@ def fixture(root, mixed=False):
                 ("sql", f"CREATE TABLE t{n} (id INT, name TEXT);"),
             ):
                 (work / f"mixed{n}.{ext}").write_text(body)
+    if sql:
+        for n in range(300):
+            (work / f"report{n}.sql").write_text(
+                f"WITH q AS (SELECT id FROM pay.orders WHERE id > {n}) "
+                "SELECT * FROM q JOIN pay.users u ON q.id=u.id;\n"
+                f"UPDATE pay.orders SET status='ok' WHERE id={n};\n"
+                f"INSERT INTO audit.events SELECT * FROM pay.orders WHERE id={n};\n"
+            )
+        (work / "bulk.sql").write_text("INSERT INTO codes VALUES (1);\n" * 5000)
     (work / "large.txt").write_text("first line\n" * 50000)
     git("add", ".")
     git("commit", "-qm", "base")
@@ -48,7 +57,7 @@ def fixture(root, mixed=False):
     return git("rev-parse", "HEAD")
 
 
-def run(binary, root, sha):
+def run(binary, root, sha, sql=False):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -70,6 +79,8 @@ def run(binary, root, sha):
         assert result.get("resolved_commit", result.get("head_commit")) == sha
         if route == "symbols":
             assert result["total_matches"] == 18000
+        if route == "dependents":
+            assert result["total_dependents"] == 300, result
         if route == "usages":
             assert result["total_matches"] == 1
         if route == "read_batch":
@@ -95,6 +106,11 @@ def run(binary, root, sha):
                                                end_line=i*2000+10) for i in range(20)])),
             ]:
                 timings[path] = statistics.median(request(path, **args) for _ in range(9))
+            if sql:
+                timings["sql_dependents"] = statistics.median(
+                    request("dependents", query="pay.orders", path_glob="**/*.sql")
+                    for _ in range(9)
+                )
             # Resident memory after the workload, excluding exited Git children.
             timings["resident_kib"] = int(subprocess.check_output(
                 ["ps", "-o", "rss=", "-p", str(proc.pid)]))
@@ -105,12 +121,13 @@ def run(binary, root, sha):
 
 
 if __name__ == "__main__":
-    binaries = [arg for arg in sys.argv[1:] if arg != "--mixed"]
+    binaries = [arg for arg in sys.argv[1:] if arg not in ("--mixed", "--sql")]
     if not binaries:
-        sys.exit("Usage: python3 scripts/benchmark.py [--mixed] BINARY [BINARY ...]")
+        sys.exit("Usage: python3 scripts/benchmark.py [--mixed] [--sql] BINARY [BINARY ...]")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        sha = fixture(root, mixed="--mixed" in sys.argv)
+        sql = "--sql" in sys.argv
+        sha = fixture(root, mixed="--mixed" in sys.argv, sql=sql)
         for iteration in range(5):
             for binary in binaries[::1 if iteration % 2 == 0 else -1]:
-                print(json.dumps({"binary": binary, **run(binary, root, sha)}), flush=True)
+                print(json.dumps({"binary": binary, **run(binary, root, sha, sql)}), flush=True)

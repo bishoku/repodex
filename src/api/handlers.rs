@@ -187,7 +187,7 @@ pub async fn exec_directory_tree(state: &AppState, req: TreeRequest) -> AppResul
 
 /// Extract a token-saving Tree-sitter AST outline of a file (imports and symbol hierarchy with bodies stripped).
 ///
-/// Use before reading unfamiliar files. Reuse qualified_name for C#, Kotlin, YAML paths, XML elements and SQL DDL. Choose exact line ranges for ambiguous Java overloads. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
+/// Use before reading unfamiliar files. Reuse qualified_name for C#, Kotlin, YAML paths, XML elements and SQL DDL or DML. SQL imports summarize table reads and writes. Choose exact line ranges for ambiguous Java overloads. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
 #[utoipa::path(
     post,
     path = "/v1/code/outline",
@@ -590,7 +590,7 @@ impl ScanEntry {
 
 /// Search AST symbol definitions across all supported source files in the repository, ignoring comments and strings.
 ///
-/// Search YAML/XML containers and SQL tables as struct, keys and columns as field. Use exact for known names, substring for discovery. For Java overloads, reuse the returned line range or specify parameter types. Narrow truncated results with kinds or path_glob. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
+/// Search YAML/XML containers and SQL tables as struct, keys and columns as field, SQL operations such as UPDATE as function. Use exact for known names, substring for discovery. For Java overloads, reuse the returned line range or specify parameter types. Narrow truncated results with kinds or path_glob. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
 #[utoipa::path(
     post,
     path = "/v1/code/symbols",
@@ -1291,7 +1291,7 @@ pub async fn exec_code_history(
 
 /// Find files whose import/use statements reference a target file, module, or symbol.
 ///
-/// Import matching is heuristic. Includes C# using directives and Java/Kotlin imports. Excludes SQL, XML and YAML dependency resolution. Pass path for module context or query for token search. Verify candidates and use find_code_usages for implicit references. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
+/// Import matching is heuristic. Includes C# using directives and Java/Kotlin imports. For SQL use a table/view definition path or table query with path_glob **/*.sql. Inspect READ and WRITE candidates in matched_imports. Excludes XML and YAML dependency resolution. Pass path for module context or query for token search. Verify candidates and use find_code_usages for implicit references. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
 #[utoipa::path(
     post,
     path = "/v1/code/dependents",
@@ -1345,6 +1345,7 @@ pub async fn exec_find_file_dependents(
 
     let mut tokens = Vec::new();
     let mut target = None;
+    let mut incomplete = false;
     if let Some(q) = &explicit_query {
         tokens.push(q.clone());
     }
@@ -1372,7 +1373,18 @@ pub async fn exec_find_file_dependents(
             })?
         };
         target = Some(Target::new(p, &index));
-        for tok in search::derive_import_tokens(p, &index.symbols) {
+        let derived = if SupportedLanguage::from_path(p) == SupportedLanguage::Sql {
+            incomplete = index.incomplete;
+            index
+                .symbols
+                .iter()
+                .filter(|s| s.kind == crate::models::SymbolKind::Struct)
+                .map(|s| s.qualified_name.clone())
+                .collect()
+        } else {
+            search::derive_import_tokens(p, &index.symbols)
+        };
+        for tok in derived {
             if !tokens.contains(&tok) {
                 tokens.push(tok);
             }
@@ -1407,13 +1419,18 @@ pub async fn exec_find_file_dependents(
     let cache = Arc::clone(&state.symbol_cache);
     let tokens_clone = tokens.clone();
 
-    let mut dependents: Vec<DependentFile> = tokio::task::spawn_blocking(move || {
+    let (mut dependents, partial) = tokio::task::spawn_blocking(move || {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let partial = AtomicBool::new(false);
         let _scan = crate::timing::Timer::start("dependents.scan");
-        candidate_entries
+        let files: Vec<DependentFile> = candidate_entries
             .par_iter()
             .filter_map(|item| {
                 let entry = &item.file;
                 let index = item.index(&cache, &fetched_blobs)?;
+                if index.incomplete && index.language == "sql" {
+                    partial.store(true, Ordering::Relaxed);
+                }
                 let matched_imports = matched_imports(
                     &entry.path,
                     &index,
@@ -1431,7 +1448,8 @@ pub async fn exec_find_file_dependents(
                     })
                 }
             })
-            .collect()
+            .collect();
+        (files, partial.into_inner())
     })
     .await
     .map_err(|e| AppError::Internal {
@@ -1440,7 +1458,7 @@ pub async fn exec_find_file_dependents(
 
     dependents.sort_by(|a, b| a.path.cmp(&b.path));
     let total_dependents = dependents.len();
-    let truncated = total_dependents > limit;
+    let truncated = incomplete || partial || total_dependents > limit;
     dependents.truncate(limit);
 
     Ok(DependentsResponse {

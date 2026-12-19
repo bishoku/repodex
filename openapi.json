@@ -3314,7 +3314,7 @@
       "name": "MIT"
     },
     "title": "repodex — Stateless Git & Tree-sitter Code Intelligence API",
-    "version": "1.3.0"
+    "version": "1.4.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -3443,7 +3443,7 @@
     },
     "/v1/code/dependents": {
       "post": {
-        "description": "Import matching is heuristic. Includes C# using directives and Java/Kotlin imports. Excludes SQL, XML and YAML dependency resolution. Pass path for module context or query for token search. Verify candidates and use find_code_usages for implicit references. Reuse the full resolved_commit SHA as git_ref across follow-up reads.",
+        "description": "Import matching is heuristic. Includes C# using directives and Java/Kotlin imports. For SQL use a table/view definition path or table query with path_glob **/*.sql. Inspect READ and WRITE candidates in matched_imports. Excludes XML and YAML dependency resolution. Pass path for module context or query for token search. Verify candidates and use find_code_usages for implicit references. Reuse the full resolved_commit SHA as git_ref across follow-up reads.",
         "operationId": "find_file_dependents",
         "requestBody": {
           "content": {
@@ -3629,7 +3629,7 @@
     },
     "/v1/code/outline": {
       "post": {
-        "description": "Use before reading unfamiliar files. Reuse qualified_name for C#, Kotlin, YAML paths, XML elements and SQL DDL. Choose exact line ranges for ambiguous Java overloads. Reuse the full resolved_commit SHA as git_ref across follow-up reads.",
+        "description": "Use before reading unfamiliar files. Reuse qualified_name for C#, Kotlin, YAML paths, XML elements and SQL DDL or DML. SQL imports summarize table reads and writes. Choose exact line ranges for ambiguous Java overloads. Reuse the full resolved_commit SHA as git_ref across follow-up reads.",
         "operationId": "get_file_outline",
         "requestBody": {
           "content": {
@@ -3835,7 +3835,7 @@
     },
     "/v1/code/symbols": {
       "post": {
-        "description": "Search YAML/XML containers and SQL tables as struct, keys and columns as field. Use exact for known names, substring for discovery. For Java overloads, reuse the returned line range or specify parameter types. Narrow truncated results with kinds or path_glob. Reuse the full resolved_commit SHA as git_ref across follow-up reads.",
+        "description": "Search YAML/XML containers and SQL tables as struct, keys and columns as field, SQL operations such as UPDATE as function. Use exact for known names, substring for discovery. For Java overloads, reuse the returned line range or specify parameter types. Narrow truncated results with kinds or path_glob. Reuse the full resolved_commit SHA as git_ref across follow-up reads.",
         "operationId": "search_symbols",
         "requestBody": {
           "content": {

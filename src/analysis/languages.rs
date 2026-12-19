@@ -72,7 +72,7 @@ impl SupportedLanguage {
     }
 
     pub fn supports_imports(self) -> bool {
-        !matches!(self, Self::PlainText | Self::Yaml | Self::Xml | Self::Sql)
+        !matches!(self, Self::PlainText | Self::Yaml | Self::Xml)
     }
 
     // Tolerant indexing must not turn unsupported syntax into a push rejection.

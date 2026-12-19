@@ -29,7 +29,7 @@ const PLAYBOOK_URI: &str = "repodex://playbook/workflows";
 const SERVER_INSTRUCTIONS: &str = r#"repodex is a stateless Git & Tree-sitter code intelligence server for remote repositories (optimized for Bitbucket Data Center). Follow these rules to maximize accuracy while minimizing token usage and latency:
 
 1. PIN COMMITS: Replicas can resolve moving refs differently. For each repository, reuse the first `resolved_commit` as `git_ref` on every follow-up read, including parallel calls. Use the full 40-character SHA.
-2. Use outline qualified_name for C#, Kotlin, YAML paths, XML elements and SQL DDL. Check templates and dialect-specific syntax by line. NEVER DUMP WHOLE FILES BLINDLY: Call `get_file_outline` first to inspect classes, functions, signatures, and line ranges (~90% fewer tokens). Then read only what you need.
+2. Use outline qualified_name for C#, Kotlin, YAML paths, XML elements and SQL DDL or DML. Check SQL table reads and writes with find_file_dependents. Check templates and dialect-specific syntax by line. NEVER DUMP WHOLE FILES BLINDLY: Call `get_file_outline` first to inspect classes, functions, signatures, and line ranges (~90% fewer tokens). Then read only what you need.
 3. BATCH READS: When reading multiple symbols or file segments, use `read_code_batch` (up to 20 items in one call) instead of repeated `read_code_segment` calls.
 4. PR REVIEW WORKFLOW:
    - Unknown PR? Call `list_pull_requests` (and `list_projects` / `list_repositories` if repo coordinates are unknown).
@@ -74,6 +74,9 @@ const PLAYBOOK_MARKDOWN: &str = r#"# repodex Agent Playbook
 
 ### 4. Configuration and schema review
 Use `get_file_outline` and copy the exact qualified_name into symbol_name. YAML sequence indices start at zero. XML selectors can include id or name. Search containers and SQL tables as struct, leaves and columns as field. Fall back to line reads and text search for partial indexes, templates and vendor SQL. Verify C# namespace and Java/Kotlin import candidates against source. Use generic edits outside Java.
+
+### 5. SQL review
+Search for UPDATE, DELETE, INSERT, MERGE or SELECT with kinds=["function"]. Copy the exact selector (e.g. pay.orders.UPDATE[0]) from the same commit. Inspect the entire statement including CTEs and WHERE. Read grouped VALUES inserts in line ranges. For each table use find_file_dependents(query, path_glob: "**/*.sql") and verify READ/WRITE candidates. Check changed predicates, join cardinality, NULL handling, column order, transaction boundaries and migration history. Confirm runtime assumptions separately. No SQL is executed.
 
 ## Error Handling Hints
 - `SYMBOL_NOT_FOUND` / `PATH_NOT_FOUND`: Check the `suggestion` field for closest Levenshtein matches or call `get_file_outline` / `get_directory_tree`.
@@ -576,7 +579,7 @@ impl ServerHandler for RepodexMcpServer {
                      1. Call `get_pull_request(project_key: \"{project}\", repo_slug: \"{repo}\", pr_id: {pr_id}, include_comments: true)` to read the PR description, reviewers, and existing comments (do not duplicate prior feedback).\n\
                      2. Call `get_code_diff(project_key: \"{project}\", repo_slug: \"{repo}\", head_ref: \"pr:{pr_id}\")` (omit `base_ref`) and use the full head_commit SHA as git_ref for all source reads and searches.\n\
                      3. Compare from_commit and head_commit and refresh both PR and diff on mismatch. Narrow truncated diffs by path_glob with base_ref=base_commit and head_ref=head_commit. Use read_code_batch at head_commit for additions and at base_commit for deletions (old_path for renames). Check item errors and incomplete reads.\n\
-                     4. For modified public functions/methods, run `find_code_usages(scope_filter: \"call_sites_only\")` and `find_file_dependents` to find candidate callers and imports. Verify them in source and state coverage limits.\n\
+                     4. For modified public functions/methods, run `find_code_usages(scope_filter: \"call_sites_only\")` and `find_file_dependents` to find candidate callers and imports. Verify them in source and state coverage limits. For SQL changes inspect full statements, predicates and table dependents.\n\
                      5. When questioning non-obvious logic, check `get_code_history(path, symbol_name)`.\n\
                      6. Present: (a) 2-3 sentence summary, (b) findings ranked by severity (BLOCKER / HIGH / MEDIUM / NIT) with exact `file:line` citations and concrete fixes, (c) call-site impact summary, and (d) recommendation (APPROVE / REQUEST_CHANGES / COMMENT)."
                 );
