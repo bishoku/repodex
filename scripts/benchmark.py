@@ -11,7 +11,7 @@ import time
 from urllib.request import urlopen, Request
 
 
-def fixture(root, mixed=False, sql=False, persistence=False):
+def fixture(root, mixed=False, sql=False, persistence=False, jdbc=False):
     work = root / "work"
     work.mkdir()
 
@@ -47,6 +47,17 @@ def fixture(root, mixed=False, sql=False, persistence=False):
                 ' @Query("select o from Order o where o.id = :id") Object find(long id);\n'
                 ' @NativeQuery("SELECT * FROM pay.orders WHERE id = ?1") Object read(long id);\n}'
             )
+    if jdbc:
+        for n in range(300):
+            (work / f"Dao{n}.java").write_text(
+                'import org.springframework.jdbc.core.JdbcTemplate;\n'
+                f'class Dao{n} {{ JdbcTemplate db; void run(long id) {{\n'
+                ' String sql = "SELECT * FROM pay.orders WHERE id = ?";\n'
+                ' db.queryForList(sql, id);\n'
+                ' db.execute("DELETE FROM broken WHERE (");\n'
+                ' db.update("UPDATE pay.orders SET processed = 1 WHERE id = ?", id);\n'
+                '} }'
+            )
     if sql:
         for n in range(300):
             (work / f"report{n}.sql").write_text(
@@ -67,7 +78,7 @@ def fixture(root, mixed=False, sql=False, persistence=False):
     return git("rev-parse", "HEAD")
 
 
-def run(binary, root, sha, sql=False, persistence=False):
+def run(binary, root, sha, sql=False, persistence=False, jdbc=False):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -126,6 +137,11 @@ def run(binary, root, sha, sql=False, persistence=False):
                     request("dependents", query="pay.orders", path_glob="Repo*.java")
                     for _ in range(9)
                 )
+            if jdbc:
+                timings["jdbc_dependents"] = statistics.median(
+                    request("dependents", query="pay.orders", path_glob="Dao*.java")
+                    for _ in range(9)
+                )
             # Resident memory after the workload, excluding exited Git children.
             timings["resident_kib"] = int(subprocess.check_output(
                 ["ps", "-o", "rss=", "-p", str(proc.pid)]))
@@ -136,14 +152,15 @@ def run(binary, root, sha, sql=False, persistence=False):
 
 
 if __name__ == "__main__":
-    binaries = [arg for arg in sys.argv[1:] if arg not in ("--mixed", "--sql", "--persistence")]
+    binaries = [arg for arg in sys.argv[1:] if arg not in ("--mixed", "--sql", "--persistence", "--jdbc")]
     if not binaries:
-        sys.exit("Usage: python3 scripts/benchmark.py [--mixed] [--sql] [--persistence] BINARY [BINARY ...]")
+        sys.exit("Usage: python3 scripts/benchmark.py [--mixed] [--sql] [--persistence] [--jdbc] BINARY [BINARY ...]")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         sql = "--sql" in sys.argv
         persistence = "--persistence" in sys.argv
-        sha = fixture(root, mixed="--mixed" in sys.argv, sql=sql, persistence=persistence)
+        jdbc = "--jdbc" in sys.argv
+        sha = fixture(root, mixed="--mixed" in sys.argv, sql=sql, persistence=persistence, jdbc=jdbc)
         for iteration in range(5):
             for binary in binaries[::1 if iteration % 2 == 0 else -1]:
-                print(json.dumps({"binary": binary, **run(binary, root, sha, sql, persistence)}), flush=True)
+                print(json.dumps({"binary": binary, **run(binary, root, sha, sql, persistence, jdbc)}), flush=True)

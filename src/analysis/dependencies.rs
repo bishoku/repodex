@@ -410,7 +410,8 @@ impl<'a> EntityCatalog<'a> {
         for q in &facts.queries {
             for label in &q.native {
                 if label.splitn(3, ' ').nth(2).is_some_and(by_table) {
-                    hits.push(format!("NATIVE_SQL {label} {}", q.owner));
+                    let origin = if q.jdbc { "JDBC" } else { "NATIVE_SQL" };
+                    hits.push(format!("{origin} {label} {}", q.owner));
                 }
             }
             if let Some(key) = query {

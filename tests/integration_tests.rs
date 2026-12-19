@@ -2491,6 +2491,57 @@ async fn extended_languages_share_symbol_read_history_search_batch_and_diff() {
     let work = TempDir::new().unwrap();
     let files = [
         (
+            "Dao.java",
+            "java",
+            "Dao.find.SQL.SELECT[0]",
+            r#"import org.springframework.jdbc.core.JdbcTemplate;
+class Dao {
+ JdbcTemplate db;
+ void find() {
+   db.execute("SELECT * FROM pay.users WHERE (");
+   db.queryForList("SELECT * FROM pay.orders WHERE id = 42");
+   db.execute("DELETE FROM pay.users WHERE (");
+ }
+ void unrelated() {}
+}"#,
+        ),
+        (
+            "a.go",
+            "go",
+            "GoAnswer",
+            "package answer\nfunc GoAnswer() int { return 42 }\n",
+        ),
+        (
+            "a.rs",
+            "rust",
+            "rust_answer",
+            "fn rust_answer() -> i32 { 42 }\n",
+        ),
+        (
+            "a.py",
+            "python",
+            "py_answer",
+            "def py_answer():\n    return 42\n",
+        ),
+        (
+            "a.js",
+            "javascript",
+            "jsAnswer",
+            "function jsAnswer() { return 42; }\n",
+        ),
+        (
+            "a.ts",
+            "typescript",
+            "tsAnswer",
+            "function tsAnswer(): number { return 42; }\n",
+        ),
+        (
+            "a.tsx",
+            "tsx",
+            "TsxAnswer",
+            "function TsxAnswer() { return <div>42</div>; }\n",
+        ),
+        (
             "A.cs",
             "csharp",
             "Pay.A.Read",
@@ -2573,6 +2624,15 @@ async fn extended_languages_share_symbol_read_history_search_batch_and_diff() {
         result
     };
     let diff = call("diff", json!({"head_ref":sha,"context_lines":0})).await;
+    let java = call("outline", json!({"path":"Dao.java"})).await;
+    assert!(java.to_string().contains("Dao.unrelated"));
+    assert!(!java.to_string().contains("pay.users"));
+    let jdbc = call("dependents", json!({"query":"pay.orders"})).await;
+    assert_eq!(
+        jdbc["dependents"][0]["matched_imports"],
+        json!(["JDBC READ SELECT pay.orders Dao.find"]),
+        "{jdbc}"
+    );
     let deps = call("dependents", json!({"path":"db.sql"})).await;
     assert_eq!(deps["matched_tokens"], json!(["pay.users"]));
     assert_eq!(deps["total_dependents"], 3, "{deps}");

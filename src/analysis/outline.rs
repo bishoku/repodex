@@ -67,7 +67,8 @@ pub(crate) fn index_tree(
         SupportedLanguage::Java => {
             let mut facts = Box::<java::JavaFile>::default();
             java::extract_java(root, bytes, None, &mut imports, &mut symbols, &mut facts);
-            facts.persistence = java::persistence::extract(root, source, &mut symbols);
+            facts.persistence =
+                java::persistence::extract(root, source, &mut symbols, &facts.imports);
             java = Some(facts);
         }
         SupportedLanguage::Go => {

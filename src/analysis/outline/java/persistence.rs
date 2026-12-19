@@ -1,5 +1,6 @@
 //! File-local Java facts only. Entity names are resolved by the dependency
 //! scan, since their mappings can change without the query blob changing.
+mod calls;
 use super::*;
 use regex::Regex;
 use std::sync::LazyLock;
@@ -27,6 +28,7 @@ pub(crate) struct Query {
     pub owner: String,
     pub op: String,
     pub native: Vec<String>,
+    pub jdbc: bool,
     pub roots: Vec<String>,
     pub properties: Vec<(String, String)>,
     pub joins: Vec<(String, String)>,
@@ -183,7 +185,7 @@ fn mapping(n: Node<'_>, owner: &str, b: &[u8]) -> Option<Entity> {
 fn static_text(
     n: Node<'_>,
     b: &[u8],
-    constants: &HashMap<&str, Node<'_>>,
+    scope: &calls::Scope<'_, '_>,
     depth: usize,
     budget: &mut usize,
 ) -> Option<String> {
@@ -193,28 +195,16 @@ fn static_text(
     *budget -= 1;
     match n.kind() {
         "string_literal" => literal(n, b),
-        "identifier" => static_text(
-            *constants.get(node_text(n, b))?,
-            b,
-            constants,
-            depth + 1,
-            budget,
-        ),
-        "parenthesized_expression" => {
-            static_text(nodes(n).next()?, b, constants, depth + 1, budget)
+        "identifier" | "field_access" => {
+            static_text(scope.initializer(n, b)?, b, scope, depth + 1, budget)
         }
+        "parenthesized_expression" => static_text(nodes(n).next()?, b, scope, depth + 1, budget),
         "binary_expression" if field(n, "operator", b) == "+" => {
-            let mut s = static_text(
-                n.child_by_field_name("left")?,
-                b,
-                constants,
-                depth + 1,
-                budget,
-            )?;
+            let mut s = static_text(n.child_by_field_name("left")?, b, scope, depth + 1, budget)?;
             s.push_str(&static_text(
                 n.child_by_field_name("right")?,
                 b,
-                constants,
+                scope,
                 depth + 1,
                 budget,
             )?);
@@ -230,7 +220,14 @@ static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?s)'(?:''|[^'])*'|"(?:""|[^"])*"|--[^\n]*|/\*.*?\*/|::|:[\w$]+|\?[0-9]+|[\w$]+(?:\.[\w$]+)*|[(),]"#).unwrap()
 });
 
-fn analyze(sql: &str, native: bool, owner: String) -> Option<Query> {
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Jpql,
+    Native,
+    Jdbc,
+}
+
+fn analyze(sql: &str, source: Source, owner: String) -> Option<Query> {
     if sql.contains("#{") || sql.contains("${") || sql.len() > 65536 {
         return None;
     }
@@ -238,11 +235,12 @@ fn analyze(sql: &str, native: bool, owner: String) -> Option<Query> {
         owner,
         op: String::new(),
         native: vec![],
+        jdbc: source == Source::Jdbc,
         roots: vec![],
         properties: vec![],
         joins: vec![],
     };
-    if native {
+    if source != Source::Jpql {
         let normalized = TOKENS.replace_all(sql, |cap: &regex::Captures<'_>| {
             let s = &cap[0];
             if s != "::" && s.starts_with([':', '?']) {
@@ -251,7 +249,13 @@ fn analyze(sql: &str, native: bool, owner: String) -> Option<Query> {
                 s.to_owned()
             }
         });
-        let index = parse_file_index("embedded.sql", &normalized);
+        let tree = parse_tree(SupportedLanguage::Sql, &normalized)?;
+        // A recovered SQL subtree may still contain a plausible table name.
+        // Discard only this JDBC call, preserving existing native query recovery.
+        if q.jdbc && tree.root_node().has_error() {
+            return None;
+        }
+        let index = index_tree(SupportedLanguage::Sql, &normalized, Some(&tree));
         let statement = index.symbols.first()?;
         if index.incomplete
             || index.symbols.len() != 1
@@ -332,20 +336,27 @@ fn analyze(sql: &str, native: bool, owner: String) -> Option<Query> {
     Some(q)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Pass {
+    Jpa,
+    Jdbc,
+}
+
 struct Collector<'a, 't> {
     bytes: &'a [u8],
-    constants: HashMap<&'a str, Node<'t>>,
+    scope: calls::Scope<'a, 't>,
+    pass: Pass,
     facts: &'a mut Facts,
     remaining: &'a mut usize,
 }
 
 impl<'t> Collector<'_, 't> {
-    fn add(&mut self, expr: Node<'t>, native: bool, owner: &str, out: &mut Vec<SymbolNode>) {
+    fn add(&mut self, expr: Node<'t>, source: Source, owner: &str, out: &mut Vec<SymbolNode>) {
         if self.facts.queries.len() >= 256 || *self.remaining == 0 {
             self.facts.partial = true;
             return;
         }
-        let Some(sql) = static_text(expr, self.bytes, &self.constants, 0, &mut 128) else {
+        let Some(sql) = static_text(expr, self.bytes, &self.scope, 0, &mut 128) else {
             return;
         };
         if sql.len() > *self.remaining || sql.len() > 65536 {
@@ -353,9 +364,10 @@ impl<'t> Collector<'_, 't> {
             return;
         }
         *self.remaining -= sql.len();
-        let Some(q) = analyze(&sql, native, owner.into()) else {
+        let Some(q) = analyze(&sql, source, owner.into()) else {
             return;
         };
+        let native = source != Source::Jpql;
         let prefix = if native { "SQL" } else { "JPQL" };
         let ordinal = out
             .iter()
@@ -365,11 +377,7 @@ impl<'t> Collector<'_, 't> {
                     && s.qualified_name.starts_with(&format!("{owner}.{prefix}."))
             })
             .count();
-        let location = self
-            .constants
-            .get(node_text(expr, self.bytes))
-            .copied()
-            .unwrap_or(expr);
+        let location = self.scope.initializer(expr, self.bytes).unwrap_or(expr);
         let targets = if native {
             q.native.join(", ")
         } else {
@@ -412,7 +420,12 @@ impl<'t> Collector<'_, 't> {
                 };
                 for key in [key, "countQuery"] {
                     if let Some(expr) = arg(a, key, b) {
-                        self.add(expr, native, owner, out)
+                        self.add(
+                            expr,
+                            if native { Source::Native } else { Source::Jpql },
+                            owner,
+                            out,
+                        )
                     }
                 }
             });
@@ -426,6 +439,8 @@ fn scan(
     symbols: &mut [SymbolNode],
     facts: &mut Facts,
     remaining: &mut usize,
+    imports: &[JavaImport],
+    pass: Pass,
 ) {
     for class in nodes(n).filter(|n| {
         matches!(
@@ -445,13 +460,18 @@ fn scan(
         else {
             continue;
         };
-        if let Some(entity) = mapping(class, &sym.qualified_name, b) {
-            facts.entities.push(entity)
+        if pass == Pass::Jpa {
+            if let Some(entity) = mapping(class, &sym.qualified_name, b) {
+                facts.entities.push(entity)
+            }
         }
-        let mut constants = HashMap::new();
+        let mut scope = calls::Scope::new(field(class, "name", b), imports);
         for item in
             nodes(body).filter(|v| matches!(v.kind(), "field_declaration" | "constant_declaration"))
         {
+            if pass == Pass::Jdbc {
+                scope.fields(item, b);
+            }
             if field(item, "type", b) != "String" {
                 continue;
             }
@@ -466,65 +486,32 @@ fn scan(
             }
             for decl in nodes(item).filter(|v| v.kind() == "variable_declarator") {
                 if let Some(val) = decl.child_by_field_name("value") {
-                    constants.insert(field(decl, "name", b), val);
+                    scope.constants.insert(field(decl, "name", b), val);
                 }
             }
         }
         let mut collector = Collector {
             bytes: b,
-            constants,
+            scope,
+            pass,
             facts,
             remaining,
         };
-        collector.annotated(class, &sym.qualified_name, &mut sym.children);
+        if pass == Pass::Jpa {
+            collector.annotated(class, &sym.qualified_name, &mut sym.children);
+        }
         let mut methods = sym.children.iter_mut().filter(|s| s.java_method.is_some());
         for method in nodes(body)
             .filter(|m| matches!(m.kind(), "method_declaration" | "constructor_declaration"))
         {
             let Some(member) = methods.next() else { break };
             let owner = member.lookup_name();
-            collector.annotated(method, &owner, &mut member.children);
-            if let Some(block) = method
-                .child_by_field_name("body")
-                .filter(|v| node_text(*v, b).contains("create"))
-            {
-                // A local or parameter can hide a static constant. Conservatively
-                // skip that binding for the whole method rather than guessing.
-                let mut hidden = Vec::new();
-                if !collector.constants.is_empty() {
-                    visit_named(method, |v| {
-                        if matches!(
-                            v.kind(),
-                            "formal_parameter" | "variable_declarator" | "spread_parameter"
-                        ) {
-                            if let Some(binding) =
-                                collector.constants.remove_entry(field(v, "name", b))
-                            {
-                                hidden.push(binding);
-                            }
-                        }
-                    });
-                }
-                visit_named(block, |call| {
-                    if call.kind() != "method_invocation" {
-                        return;
-                    }
-                    let native = match field(call, "name", b) {
-                        "createNativeQuery" => true,
-                        "createQuery" => false,
-                        _ => return,
-                    };
-                    if let Some(expr) = call
-                        .child_by_field_name("arguments")
-                        .and_then(|args| nodes(args).next())
-                    {
-                        collector.add(expr, native, &owner, &mut member.children);
-                    }
-                });
-                collector.constants.extend(hidden);
+            if pass == Pass::Jpa {
+                collector.annotated(method, &owner, &mut member.children);
             }
+            collector.calls(method, &owner, &mut member.children);
         }
-        scan(body, b, &mut sym.children, facts, remaining);
+        scan(body, b, &mut sym.children, facts, remaining, imports, pass);
     }
 }
 
@@ -532,12 +519,34 @@ pub(crate) fn extract(
     root: Node<'_>,
     source: &str,
     symbols: &mut [SymbolNode],
+    imports: &[JavaImport],
 ) -> Option<Box<Facts>> {
-    if !source.contains("Query") && !source.contains("Queries") && !source.contains("Entity") {
-        return None;
-    }
     let mut facts = Facts::default();
-    scan(root, source.as_bytes(), symbols, &mut facts, &mut 524288);
+    let mut remaining = 524288;
+    // Preserve native SQL selector ordinals and reserve the existing file
+    // budget for JPA first, even when JDBC occurs earlier in the source.
+    if source.contains("Query") || source.contains("Queries") || source.contains("Entity") {
+        scan(
+            root,
+            source.as_bytes(),
+            symbols,
+            &mut facts,
+            &mut remaining,
+            imports,
+            Pass::Jpa,
+        );
+    }
+    if source.contains("org.springframework.jdbc.") || source.contains("java.sql.") {
+        scan(
+            root,
+            source.as_bytes(),
+            symbols,
+            &mut facts,
+            &mut remaining,
+            imports,
+            Pass::Jdbc,
+        );
+    }
     (facts.partial || !facts.entities.is_empty() || !facts.queries.is_empty())
         .then(|| Box::new(facts))
 }
@@ -653,13 +662,13 @@ class A {
             ("UPDATE com.acme.Order o SET o.x=:value", "UPDATE"),
             ("DELETE FROM com.acme.Order o WHERE o.id=?1", "DELETE"),
         ] {
-            let q = analyze(sql, false, "run".into()).unwrap();
+            let q = analyze(sql, Source::Jpql, "run".into()).unwrap();
             assert_eq!(q.roots, ["com.acme.Order"]);
             assert_eq!(q.op, op);
         }
         let q = analyze(
             "SELECT ':id', '?1' FROM t WHERE x=:x AND id IN (:ids) -- :no",
-            true,
+            Source::Native,
             "read".into(),
         )
         .unwrap();

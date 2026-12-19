@@ -55,3 +55,20 @@ Run the mixed benchmark above with v1.4.0 and v1.5.0 release builds. The second 
 | Persistence | v1.5.0 | 44.51 | 10.87 | 36.69 | 37.36 | 26.24 | 42688 |
 
 Median warm dependency latency was 10.25 ms for `pay.orders` over five local runs of nine requests. Timing and RSS vary between runs. The mixed fixture uses different inputs from the persistence fixture, so compare versions only within the mixed rows.
+
+## JDBC extraction
+
+The combined fixture includes the mixed languages, SQL and Java persistence workloads above. Run both optimized binaries against the same upstream. The separate JDBC fixture adds 300 DAO classes to the original Java workload. Each class contains a parameterized SELECT via a local string, malformed SQL, and an UPDATE. Each dependency request must count all 300 DAOs for `pay.orders`.
+
+```sh
+python3 scripts/benchmark.py --mixed --sql --persistence /path/to/v1.5.0 target/release/repodex
+python3 scripts/benchmark.py --jdbc target/release/repodex
+```
+
+| Fixture | Build | Cold search (ms) | Warm search (ms) | Usages (ms) | Diff (ms) | Batch (ms) | RSS (KiB) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Combined | v1.5.0 | 78.55 | 13.96 | 56.88 | 47.71 | 35.16 | 58368 |
+| Combined | JDBC | 75.35 | 14.56 | 57.50 | 43.59 | 28.75 | 58624 |
+| JDBC | JDBC | 50.82 | 11.67 | 42.20 | 40.81 | 30.97 | 42304 |
+
+Warm table dependency medians on the combined workload were 13.18 ms and 11.15 ms for SQL, and 13.34 ms and 11.56 ms for Java persistence, respectively. The dedicated JDBC workload took 11.02 ms for warm table dependency search. Only the combined rows are directly comparable. These are five-run local medians, with variation between runs. They do not establish production latency or a statistically significant speed change.
