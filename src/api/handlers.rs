@@ -8,7 +8,7 @@ use globset::{Glob, GlobMatcher};
 use rayon::prelude::*;
 use regex::Regex;
 
-use crate::analysis::dependencies::{matched_imports, Target};
+use crate::analysis::dependencies::{matched_imports, EntityCatalog, Target};
 use crate::analysis::languages::SupportedLanguage;
 use crate::analysis::{search, ParsedFileIndex, SymbolCache};
 use crate::api::openapi::SCALAR_DOCS_HTML;
@@ -187,7 +187,7 @@ pub async fn exec_directory_tree(state: &AppState, req: TreeRequest) -> AppResul
 
 /// Extract a token-saving Tree-sitter AST outline of a file (imports and symbol hierarchy with bodies stripped).
 ///
-/// Use before reading unfamiliar files. Reuse qualified_name for C#, Kotlin, YAML paths, XML elements and SQL DDL or DML. SQL imports summarize table reads and writes. Choose exact line ranges for ambiguous Java overloads. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
+/// Use before reading unfamiliar files. Reuse qualified_name for C#, Kotlin, YAML paths, XML elements and SQL DDL or DML. SQL imports summarize table reads and writes. Java query selectors include SQL or JPQL and refer to Java source lines. Choose exact line ranges for ambiguous Java overloads. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
 #[utoipa::path(
     post,
     path = "/v1/code/outline",
@@ -263,7 +263,7 @@ pub async fn exec_file_outline(
 
 /// Read a targeted code segment from a file by AST `symbol_name` or 1-based line range (max 400 lines).
 ///
-/// symbol_name takes precedence over lines. Use Class.method(String) for Java overloads. Continue long reads by line without symbol_name. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
+/// symbol_name takes precedence over lines. Use Class.method(String) for Java overloads. Copy the full outline selector for embedded SQL/JPQL. Continue long reads by line without symbol_name. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
 #[utoipa::path(
     post,
     path = "/v1/code/read",
@@ -590,7 +590,7 @@ impl ScanEntry {
 
 /// Search AST symbol definitions across all supported source files in the repository, ignoring comments and strings.
 ///
-/// Search YAML/XML containers and SQL tables as struct, keys and columns as field, SQL operations such as UPDATE as function. Use exact for known names, substring for discovery. For Java overloads, reuse the returned line range or specify parameter types. Narrow truncated results with kinds or path_glob. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
+/// Search YAML/XML containers and SQL tables as struct, keys and columns as field, SQL operations and embedded Java queries such as SELECT as function. Use exact for known names, substring for discovery. For Java overloads, reuse the returned line range or specify parameter types. Narrow truncated results with kinds or path_glob. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
 #[utoipa::path(
     post,
     path = "/v1/code/symbols",
@@ -703,7 +703,14 @@ pub async fn exec_search_symbols(
         (
             total,
             matches,
-            indexed.iter().any(|(_, idx)| idx.incomplete),
+            indexed.iter().any(|(_, idx)| {
+                idx.incomplete
+                    || idx
+                        .java
+                        .as_ref()
+                        .and_then(|j| j.persistence.as_ref())
+                        .is_some_and(|f| f.partial)
+            }),
         )
     })
     .await
@@ -1291,7 +1298,7 @@ pub async fn exec_code_history(
 
 /// Find files whose import/use statements reference a target file, module, or symbol.
 ///
-/// Import matching is heuristic. Includes C# using directives and Java/Kotlin imports. For SQL use a table/view definition path or table query with path_glob **/*.sql. Inspect READ and WRITE candidates in matched_imports. Excludes XML and YAML dependency resolution. Pass path for module context or query for token search. Verify candidates and use find_code_usages for implicit references. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
+/// Import matching is heuristic. Includes C# using directives and Java/Kotlin imports. Use a SQL definition path, Java entity path or table query. Omit path_glob for cross-language results. Check JPA, NATIVE_SQL and JPQL candidates against the declarations. Inspect READ and WRITE candidates in matched_imports. Excludes XML and YAML dependency resolution. Pass path for module context or query for token search. Verify candidates and use find_code_usages for implicit references. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
 #[utoipa::path(
     post,
     path = "/v1/code/dependents",
@@ -1345,6 +1352,7 @@ pub async fn exec_find_file_dependents(
 
     let mut tokens = Vec::new();
     let mut target = None;
+    let mut target_index = None;
     let mut incomplete = false;
     if let Some(q) = &explicit_query {
         tokens.push(q.clone());
@@ -1384,6 +1392,7 @@ pub async fn exec_find_file_dependents(
         } else {
             search::derive_import_tokens(p, &index.symbols)
         };
+        target_index = Some(index);
         for tok in derived {
             if !tokens.contains(&tok) {
                 tokens.push(tok);
@@ -1394,6 +1403,11 @@ pub async fn exec_find_file_dependents(
     let max_bytes = state.config.max_file_bytes as u64;
     let entries = state.repo_manager.full_tree(&resolved).await?;
 
+    // A Java result glob may exclude the entity file needed to resolve JPQL.
+    let entries_need_mappings = glob_matcher.is_some()
+        && entries.iter().any(|e| {
+            e.path.ends_with(".java") && match_optional_glob(glob_matcher.as_ref(), &e.path)
+        });
     let candidate_entries: Vec<_> = entries
         .iter()
         .filter(|e| {
@@ -1404,7 +1418,10 @@ pub async fn exec_find_file_dependents(
             lang.supports_imports()
                 && (explicit_query.is_some() || target.as_ref().is_none_or(|t| t.can_import(lang)))
                 && e.size_bytes.map(|s| s <= max_bytes).unwrap_or(true)
-                && match_optional_glob(glob_matcher.as_ref(), &e.path)
+                && (match_optional_glob(glob_matcher.as_ref(), &e.path)
+                    || (lang == SupportedLanguage::Java
+                        && glob_matcher.is_some()
+                        && entries_need_mappings))
         })
         .cloned()
         .collect();
@@ -1423,22 +1440,50 @@ pub async fn exec_find_file_dependents(
         use std::sync::atomic::{AtomicBool, Ordering};
         let partial = AtomicBool::new(false);
         let _scan = crate::timing::Timer::start("dependents.scan");
-        let files: Vec<DependentFile> = candidate_entries
+        let indexed: Vec<_> = candidate_entries
             .par_iter()
-            .filter_map(|item| {
-                let entry = &item.file;
-                let index = item.index(&cache, &fetched_blobs)?;
-                if index.incomplete && index.language == "sql" {
+            .filter_map(|item| Some((&item.file, item.index(&cache, &fetched_blobs)?)))
+            .collect();
+        let mut catalog = EntityCatalog::default();
+        if let Some(idx) = &target_index {
+            catalog.add(idx)
+        }
+        for (_, idx) in &indexed {
+            catalog.add(idx)
+        }
+        let files: Vec<DependentFile> = indexed
+            .par_iter()
+            .filter_map(|(entry, index)| {
+                if !match_optional_glob(glob_matcher.as_ref(), &entry.path) {
+                    return None;
+                }
+                if (index.incomplete && index.language == "sql")
+                    || index
+                        .java
+                        .as_ref()
+                        .and_then(|j| j.persistence.as_ref())
+                        .is_some_and(|f| f.partial)
+                {
                     partial.store(true, Ordering::Relaxed);
                 }
-                let matched_imports = matched_imports(
+                let mut matched_imports = matched_imports(
                     &entry.path,
-                    &index,
+                    index,
                     target.as_ref(),
                     explicit_query.as_deref(),
                     &tokens_clone,
                 );
 
+                for label in catalog.matches(
+                    index,
+                    target.as_ref(),
+                    explicit_query.as_deref(),
+                    &tokens_clone,
+                ) {
+                    if !matched_imports.contains(&label) {
+                        matched_imports.push(label)
+                    }
+                }
                 if matched_imports.is_empty() {
                     None
                 } else {

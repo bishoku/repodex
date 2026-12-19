@@ -73,7 +73,7 @@ Pin `resolved_commit` for follow-up reads. When `truncated` is true, narrow the 
 
 Copy `qualified_name` from the outline into `symbol_name` for reads, batch items and history. For example, use `Pay.Service.Read`, `server.ports[0].number`, `config.item[port]` or `pay.users.age`. YAML multi-document paths start with a zero-based document index. A literal dotted key uses bracket notation such as `app["a.b"]`. XML repeated siblings after the first receive numeric suffixes. YAML scalar values and XML text stay out of signatures. Reads return whole source lines, which may contain adjacent values.
 
-Search containers and tables as `struct`, leaf keys and columns as `field`, SQL routines as `function` and indexes as `constant`. Use text search for embedded SQL and configuration dependencies. Call-site filtering covers programming languages only. Use explicit line ranges for ambiguous overloads outside Java. The five new grammars are best effort, especially for templates, vendor SQL and generated files. No template execution, alias expansion or external entity resolution occurs. Each new index is limited to 2,048 symbols, 48 traversal levels and paths of about 512 bytes. Limit hits set `truncated` in symbol searches and require text or line reads for direct access. Diff annotations may be partial.
+Search containers and tables as `struct`, leaf keys and columns as `field`, SQL routines as `function` and indexes as `constant`. Use text search for dynamic queries and configuration dependencies. Call-site filtering covers programming languages only. Use explicit line ranges for ambiguous overloads outside Java. The five new grammars are best effort, especially for templates, vendor SQL and generated files. No template execution, alias expansion or external entity resolution occurs. Each new index is limited to 2,048 symbols, 48 traversal levels and paths of about 512 bytes. Limit hits set `truncated` in symbol searches and require text or line reads for direct access. Diff annotations may be partial.
 
 Import matches are candidates. Explicit query tokens can broaden path results. Wildcards may be unused, implicit Java references can be absent, and Go modules with the same directory suffix may overlap. Project aliases, dynamic loading, transitive re-exports and runtime dispatch require manual verification. Size limits also restrict coverage.
 
@@ -84,7 +84,16 @@ Use `get_file_outline` on a standalone `.sql` file. Top-level SELECT (including 
 - Search for `UPDATE` with `kinds: ["function"]` and `path_glob: "**/*.sql"`. The first update to a table might be `pay.orders.UPDATE[0]`. Ordinals count per file, target spelling and operation. SELECT uses the first physical source encountered, including sources inside CTEs, or `SELECT[0]` if there is none. Pin the commit before reusing selectors.
 - Use `find_file_dependents` with a table or view definition path, or `query: "pay.orders"` and `path_glob: "**/*.sql"`. The path mode considers unqualified references as candidates. A qualified query matches that spelling only. A bare name can match several schemas. Unquoted comparisons ignore ASCII case. Preserve double quotes and case for quoted names.
 - Outline `imports` and dependency `matched_imports` carry deduplicated labels such as `READ SELECT pay.orders` and `WRITE UPDATE pay.orders`. Source relations include JOINs, nested queries and CTE bodies. CTE names and aliases are local. Verify candidates in source, especially for search paths, vendor syntax, views and migrations. Reads and writes describe syntactic roles, not database privileges or actual execution.
-- Consecutive simple INSERT VALUES statements on the same target share a range and count. Read groups over 400 lines in chunks. Signatures omit literal values. Review filters, join cardinality and transaction boundaries. SQL is never executed. Stored routine bodies, dynamic queries and column lineage are outside this analysis.
+- Consecutive simple INSERT VALUES statements on the same target share a range and count. Read groups over 400 lines in chunks. Signatures omit literal values. Review filters, join cardinality and transaction boundaries. SQL is never executed. Stored routine bodies, dynamic queries and full column lineage are outside this analysis.
+
+### Java persistence review
+
+Use `find_file_dependents` with a DDL path, entity path or table name such as `pay.orders`. Leave `path_glob` unset to include both Java and SQL. A filter like `**/repo/*.java` limits the results but entity definitions elsewhere in the same snapshot can still participate in resolution. The service caches file-local facts by blob and resolves entity names for the requested commit. Duplicate entity names cannot establish a unique table mapping.
+
+- Check `matched_imports` for Java imports, JPA table and relationship mappings, native SQL reads/writes and JPQL candidates. Query `pay.orders.order_id` for explicit column bindings and simple JPQL property uses. Field and getter annotations from javax and jakarta are supported, including Id, Column, JoinColumn, JoinTable, Transient and the four basic relationship types. Inspect annotations for precision, scale and nullability. Only explicit table names establish database mappings.
+- Use `get_file_outline` or search for `SELECT` with `kinds: ["function"]`. Copy the exact selector into reads, batch requests and history. Examples include `Repo.find.SQL.SELECT[0]` and `Repo.find.JPQL.SELECT[0]`. Embedded symbols point at Java lines, including delimiters and adjacent code. An identifier backed by a local class constant points to its initializer. Edit the owning Java declaration or text, not the query selector.
+- Static query candidates include Spring Data `@Query`, `@NativeQuery`, count queries, named JPA queries including containers and calls named `createNativeQuery` or `createQuery`. String literals, text blocks, literal concatenation and bounded same-class constant references are supported. SQL bind markers are normalized only during analysis. Source annotations and line reads can contain literal values.
+- JPQL/HQL analysis covers basic SELECT/FROM, UPDATE, DELETE and direct association joins including JOIN FETCH. Verify candidates against source. No classpath or receiver type inference, naming strategy execution, dynamic SQL, SpEL evaluation, Criteria API or runtime SQL generation. Unsupported expressions may be absent. Up to 256 queries, 64 KiB per expression and 512 KiB of analyzed query text per Java file. Use text search for missed references.
 
 ### Freshness and diagnostics
 
@@ -102,7 +111,7 @@ docker run --rm -p 8080:8080 \
   -e GIT_BASE_URL="https://git.example.com" \
   -e GIT_AUTH_TOKEN="your-pat-token" \
   -v repodex_data:/data \
-  docker.io/bishoku/repodex:v1.4.0
+  docker.io/bishoku/repodex:v1.5.0
 ```
 
 ### Docker Compose

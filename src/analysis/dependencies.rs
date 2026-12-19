@@ -7,6 +7,7 @@ pub(crate) struct Target {
     lang: Lang,
     package: Option<String>,
     types: Vec<String>,
+    entities: Vec<Entity>,
 }
 
 fn web(lang: Lang) -> bool {
@@ -75,6 +76,12 @@ impl Target {
             types.extend(index.symbols.iter().map(|s| s.qualified_name.clone()));
         }
         Self {
+            entities: index
+                .java
+                .as_ref()
+                .and_then(|j| j.persistence.as_ref())
+                .map(|f| f.entities.clone())
+                .unwrap_or_default(),
             path: path.into(),
             lang: Lang::from_path(path),
             package,
@@ -85,6 +92,8 @@ impl Target {
     pub(crate) fn can_import(&self, lang: Lang) -> bool {
         self.lang == Lang::PlainText
             || self.lang == lang
+            || (self.lang == Lang::Sql && lang == Lang::Java)
+            || (!self.entities.is_empty() && lang == Lang::Sql)
             || (web(self.lang) && web(lang))
             || matches!(
                 (self.lang, lang),
@@ -290,6 +299,158 @@ pub(crate) fn matched_imports(
         .collect()
 }
 
+// Resolve only within this scan's commit. A duplicate short name is ambiguous
+// even if the entities happen to have identical table mappings.
+use super::outline::java::persistence::Entity;
+use std::collections::HashMap;
+
+#[derive(Default)]
+pub(crate) struct EntityCatalog<'a>(HashMap<String, Option<&'a Entity>>);
+
+impl<'a> EntityCatalog<'a> {
+    pub fn add(&mut self, index: &'a ParsedFileIndex) {
+        let Some(java) = &index.java else { return };
+        let Some(facts) = &java.persistence else {
+            return;
+        };
+        for e in &facts.entities {
+            let full = java.package.as_ref().map(|p| format!("{p}.{}", e.class));
+            for name in [Some(e.name.clone()), Some(e.class.clone()), full]
+                .into_iter()
+                .flatten()
+            {
+                self.0
+                    .entry(name)
+                    .and_modify(|entry| {
+                        if entry.is_some_and(|old| !std::ptr::eq(old, e)) {
+                            *entry = None;
+                        }
+                    })
+                    .or_insert(Some(e));
+            }
+        }
+    }
+    fn get(&self, key: &str) -> Option<&'a Entity> {
+        self.0.get(key).copied().flatten()
+    }
+
+    pub fn matches(
+        &self,
+        index: &ParsedFileIndex,
+        target: Option<&Target>,
+        query: Option<&str>,
+        tokens: &[String],
+    ) -> Vec<String> {
+        let sql = target.is_some_and(|t| t.lang == Lang::Sql);
+        let entities = target.map_or(&[][..], |t| t.entities.as_slice());
+        let by_table = |table: &str| {
+            let same = |name: &str| table_matches(table, name) || table_matches(name, table);
+            query.is_some_and(|q| table_matches(table, q))
+                || (sql && tokens.iter().any(|s| same(s)))
+                || entities
+                    .iter()
+                    .any(|e| e.table.iter().chain(&e.joins).any(|name| same(name)))
+        };
+        let by_entity = |name: &str| {
+            query == Some(name)
+                || entities.iter().any(|e| {
+                    name == e.name
+                        || name == e.class
+                        || self
+                            .get(name)
+                            .is_some_and(|r| r.class == e.class && r.name == e.name)
+                })
+        };
+        let mut hits = Vec::new();
+        if index.language == "sql" && !entities.is_empty() {
+            for label in &index.imports {
+                if label.splitn(3, ' ').nth(2).is_some_and(by_table) {
+                    hits.push(label.clone())
+                }
+            }
+            for s in &index.symbols {
+                if s.kind == crate::models::SymbolKind::Struct && by_table(&s.qualified_name) {
+                    hits.push(format!("DDL {}", s.qualified_name))
+                }
+            }
+        }
+        let Some(facts) = index.java.as_ref().and_then(|j| j.persistence.as_ref()) else {
+            return hits;
+        };
+        for e in &facts.entities {
+            if let Some(table) = e.table.as_deref().filter(|t| by_table(t)) {
+                hits.push(format!("JPA TABLE {table} {}", e.class));
+            }
+            for table in &e.joins {
+                if by_table(table) {
+                    hits.push(format!("JPA JOIN TABLE {table} {}", e.class))
+                }
+            }
+            for (prop, col) in &e.columns {
+                if query == Some(col)
+                    || e.table
+                        .as_ref()
+                        .is_some_and(|t| query == Some(&format!("{t}.{col}")))
+                {
+                    let key = if e.ids.contains(prop) { "ID" } else { "COLUMN" };
+                    hits.push(format!("JPA {key} {col} {}.{prop}", e.class));
+                }
+            }
+            for (prop, entity) in &e.relations {
+                if by_entity(entity)
+                    || self
+                        .get(entity)
+                        .and_then(|r| r.table.as_deref())
+                        .is_some_and(by_table)
+                {
+                    hits.push(format!("JPA RELATION {}.{prop} -> {entity}", e.class))
+                }
+            }
+        }
+        for q in &facts.queries {
+            for label in &q.native {
+                if label.splitn(3, ' ').nth(2).is_some_and(by_table) {
+                    hits.push(format!("NATIVE_SQL {label} {}", q.owner));
+                }
+            }
+            if let Some(key) = query {
+                for (name, prop) in &q.properties {
+                    if let Some(e) = self.get(name) {
+                        let mapped = e.columns.iter().any(|(field, col)| {
+                            field == prop
+                                && (key == col
+                                    || e.table
+                                        .as_ref()
+                                        .is_some_and(|t| key == format!("{t}.{col}")))
+                        });
+                        if mapped || key == format!("{name}.{prop}") {
+                            hits.push(format!("JPQL PROPERTY {name}.{prop} {}", q.owner));
+                        }
+                    }
+                }
+            }
+            let mut record = |name: &str, access: &str| {
+                let table = self.get(name).and_then(|e| e.table.as_deref());
+                if by_entity(name) || table.is_some_and(by_table) {
+                    let mapping = table.map(|t| format!(" -> {t}")).unwrap_or_default();
+                    hits.push(format!("{access} JPQL {name}{mapping} {}", q.owner));
+                }
+            };
+            for name in &q.roots {
+                record(name, if q.op == "SELECT" { "READ" } else { "WRITE" })
+            }
+            for (root, prop) in &q.joins {
+                if let Some(dest) = self.get(root).and_then(|e| e.relations.get(prop)) {
+                    record(dest, "READ")
+                }
+            }
+        }
+        hits.sort();
+        hits.dedup();
+        hits
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,6 +468,27 @@ mod tests {
             &derive_import_tokens(path, &file.symbols),
         )
         .len()
+    }
+
+    #[test]
+    fn entity_resolution_does_not_guess_ambiguous_or_implicit_tables() {
+        let a = parse_file_index(
+            "A.java",
+            r#"package a; @Entity @Table(name="one") class Order {}"#,
+        );
+        let b = parse_file_index(
+            "B.java",
+            r#"package b; @Entity @Table(name="two") class Order {}"#,
+        );
+        let c = parse_file_index("C.java", "@Entity class LineItem {}");
+        let mut map = EntityCatalog::default();
+        for file in [&a, &b, &c] {
+            map.add(file);
+        }
+        assert!(map.get("Order").is_none());
+        assert_eq!(map.get("a.Order").unwrap().table.as_deref(), Some("one"));
+        assert_eq!(map.get("b.Order").unwrap().table.as_deref(), Some("two"));
+        assert!(map.get("LineItem").unwrap().table.is_none());
     }
 
     #[test]

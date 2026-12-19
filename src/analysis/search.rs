@@ -590,6 +590,10 @@ fn collect_overlapping(
             collect_overlapping(&sym.children, start_line, end_line, &mut child_matches);
         }
         if !child_matches.is_empty() {
+            if sym.java_method.is_some() && sym.end_line >= start_line && sym.start_line <= end_line
+            {
+                out.push(sym.lookup_name());
+            }
             out.extend(child_matches);
         } else if sym.end_line >= start_line && sym.start_line <= end_line {
             out.push(sym.lookup_name());
