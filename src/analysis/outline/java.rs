@@ -1,9 +1,11 @@
 //! File-local Java facts. No classpath, type inference or repository paths.
+pub(crate) mod persistence;
 use super::*;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Default)]
 pub struct JavaFile {
+    pub(crate) persistence: Option<Box<persistence::Facts>>,
     pub package: Option<String>,
     pub imports: Vec<JavaImport>,
     pub inheritance: HashMap<String, Parents>,

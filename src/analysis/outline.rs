@@ -67,6 +67,7 @@ pub(crate) fn index_tree(
         SupportedLanguage::Java => {
             let mut facts = Box::<java::JavaFile>::default();
             java::extract_java(root, bytes, None, &mut imports, &mut symbols, &mut facts);
+            facts.persistence = java::persistence::extract(root, source, &mut symbols);
             java = Some(facts);
         }
         SupportedLanguage::Go => {
@@ -669,7 +670,7 @@ fn extract_rust_attributes(node: Node<'_>, bytes: &[u8]) -> Vec<String> {
 // ============================================================================
 
 /// Iterative traversal for imports nested inside functions and control flow.
-fn visit_named(root: Node<'_>, mut visit: impl FnMut(Node<'_>)) {
+fn visit_named<'t>(root: Node<'t>, mut visit: impl FnMut(Node<'t>)) {
     let mut cursor = root.walk();
     loop {
         let node = cursor.node();

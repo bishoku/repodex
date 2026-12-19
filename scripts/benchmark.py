@@ -11,7 +11,7 @@ import time
 from urllib.request import urlopen, Request
 
 
-def fixture(root, mixed=False, sql=False):
+def fixture(root, mixed=False, sql=False, persistence=False):
     work = root / "work"
     work.mkdir()
 
@@ -37,6 +37,16 @@ def fixture(root, mixed=False, sql=False):
                 ("sql", f"CREATE TABLE t{n} (id INT, name TEXT);"),
             ):
                 (work / f"mixed{n}.{ext}").write_text(body)
+    if persistence:
+        (work / "Order.java").write_text(
+            '@Entity @Table(schema="pay", name="orders") class Order { @Id long id; }'
+        )
+        for n in range(300):
+            (work / f"Repo{n}.java").write_text(
+                f'interface Repo{n} {{\n'
+                ' @Query("select o from Order o where o.id = :id") Object find(long id);\n'
+                ' @NativeQuery("SELECT * FROM pay.orders WHERE id = ?1") Object read(long id);\n}'
+            )
     if sql:
         for n in range(300):
             (work / f"report{n}.sql").write_text(
@@ -57,7 +67,7 @@ def fixture(root, mixed=False, sql=False):
     return git("rev-parse", "HEAD")
 
 
-def run(binary, root, sha, sql=False):
+def run(binary, root, sha, sql=False, persistence=False):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -111,6 +121,11 @@ def run(binary, root, sha, sql=False):
                     request("dependents", query="pay.orders", path_glob="**/*.sql")
                     for _ in range(9)
                 )
+            if persistence:
+                timings["java_dependents"] = statistics.median(
+                    request("dependents", query="pay.orders", path_glob="Repo*.java")
+                    for _ in range(9)
+                )
             # Resident memory after the workload, excluding exited Git children.
             timings["resident_kib"] = int(subprocess.check_output(
                 ["ps", "-o", "rss=", "-p", str(proc.pid)]))
@@ -121,13 +136,14 @@ def run(binary, root, sha, sql=False):
 
 
 if __name__ == "__main__":
-    binaries = [arg for arg in sys.argv[1:] if arg not in ("--mixed", "--sql")]
+    binaries = [arg for arg in sys.argv[1:] if arg not in ("--mixed", "--sql", "--persistence")]
     if not binaries:
-        sys.exit("Usage: python3 scripts/benchmark.py [--mixed] [--sql] BINARY [BINARY ...]")
+        sys.exit("Usage: python3 scripts/benchmark.py [--mixed] [--sql] [--persistence] BINARY [BINARY ...]")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         sql = "--sql" in sys.argv
-        sha = fixture(root, mixed="--mixed" in sys.argv, sql=sql)
+        persistence = "--persistence" in sys.argv
+        sha = fixture(root, mixed="--mixed" in sys.argv, sql=sql, persistence=persistence)
         for iteration in range(5):
             for binary in binaries[::1 if iteration % 2 == 0 else -1]:
-                print(json.dumps({"binary": binary, **run(binary, root, sha, sql)}), flush=True)
+                print(json.dumps({"binary": binary, **run(binary, root, sha, sql, persistence)}), flush=True)

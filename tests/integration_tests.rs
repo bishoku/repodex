@@ -2629,3 +2629,149 @@ async fn extended_languages_share_symbol_read_history_search_batch_and_diff() {
         "{batch}"
     );
 }
+
+#[tokio::test]
+async fn persistence_dependencies_and_source_ranges_follow_the_requested_commit() {
+    let upstream = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let work = TempDir::new().unwrap();
+    run_git(work.path(), &["init", "-b", "main"]);
+    write_repo_file(
+        work.path(),
+        "User.java",
+        r#"package pay;
+@jakarta.persistence.Entity @jakarta.persistence.Table(name="users",schema="pay")
+class User { @Id Long id; }"#,
+    );
+    write_repo_file(
+        work.path(),
+        "Repo.java",
+        r#"package pay;
+interface Repo {
+ @Query("select p from Purchase p join fetch p.customer where p.id > 1")
+ Object find();
+}"#,
+    );
+    write_repo_file(
+        work.path(),
+        "schema.sql",
+        "CREATE TABLE pay.orders (id INT);",
+    );
+    write_repo_file(work.path(), "report.sql", "SELECT * FROM pay.orders;");
+    write_repo_file(work.path(), "Use.java", "import pay.Order; class Use {}");
+    let mut commits = Vec::new();
+    for table in ["orders", "archived"] {
+        write_repo_file(
+            work.path(),
+            "Order.java",
+            &format!(
+                r#"package pay;
+import jakarta.persistence.*;
+@Entity(name="Purchase") @Table(schema="pay",name="{table}")
+class Order {{
+ @Id @Column(name="order_id") Long id;
+ @ManyToOne User customer;
+}}"#
+            ),
+        );
+        write_repo_file(
+            work.path(),
+            "Native.java",
+            &format!(
+                r#"interface Native {{
+ @Query(value = """
+ SELECT * FROM pay.{table}
+ WHERE id = :id
+ """, nativeQuery = true)
+ Object read(long id);
+}}"#
+            ),
+        );
+        run_git(work.path(), &["add", "."]);
+        run_git(work.path(), &["commit", "-m", table]);
+        commits.push(run_git(work.path(), &["rev-parse", "HEAD"]));
+    }
+    run_git(
+        upstream.path(),
+        &[
+            "clone",
+            "--bare",
+            work.path().to_str().unwrap(),
+            "scm/PAY/demo.git",
+        ],
+    );
+    let app = build_router(AppState::new(test_config(upstream.path(), data.path())).unwrap());
+    let call = async |op: &str, mut args: Value| {
+        args["project_key"] = json!("PAY");
+        args["repo_slug"] = json!("demo");
+        let (status, _, result) =
+            send_json(&app, "POST", &format!("/v1/code/{op}"), Some(args), None).await;
+        assert_eq!(status, StatusCode::OK, "{op}: {result}");
+        result
+    };
+    for i in [0, 1, 0] {
+        let dep = call(
+            "dependents",
+            json!({"path":"schema.sql","git_ref":commits[i]}),
+        )
+        .await;
+        assert_eq!(dep["total_dependents"], if i == 0 { 4 } else { 1 }, "{dep}");
+        assert_eq!(
+            dep.to_string().contains("READ JPQL Purchase -> pay.orders"),
+            i == 0,
+            "{dep}"
+        );
+        let join = call(
+            "dependents",
+            json!({"query":"pay.users","git_ref":commits[i],"path_glob":"Repo.java"}),
+        )
+        .await;
+        assert_eq!(join["total_dependents"], 1, "{join}");
+    }
+    let reverse = call(
+        "dependents",
+        json!({"path":"Order.java","git_ref":commits[0]}),
+    )
+    .await;
+    for path in [
+        "Use.java",
+        "schema.sql",
+        "report.sql",
+        "Native.java",
+        "Repo.java",
+    ] {
+        assert!(reverse.to_string().contains(path), "{path}: {reverse}");
+    }
+    let col = call(
+        "dependents",
+        json!({"query":"pay.orders.order_id","git_ref":commits[0]}),
+    )
+    .await;
+    assert_eq!(col["total_dependents"], 2, "{col}");
+    assert!(col.to_string().contains("JPQL PROPERTY Purchase.id"));
+    let name = "Native.read.SQL.SELECT[0]";
+    let args = json!({"path":"Native.java","symbol_name":name});
+    let search = call("symbols", json!({"query":name,"match_mode":"exact"})).await;
+    assert_eq!(search["total_matches"], 1, "{search}");
+    let read = call("read", args.clone()).await;
+    assert!(read["content"].as_str().unwrap().contains("pay.archived"));
+    let batch=call("read_batch",json!({"items":[args.clone(),{"path":"Repo.java","symbol_name":"Repo.find.JPQL.SELECT[0]"}]})).await;
+    assert!(
+        batch["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["ok"] == true),
+        "{batch}"
+    );
+    let hist = call("history", args).await;
+    assert_eq!(hist["symbol_matched"], name);
+    let diff = call("diff", json!({"head_ref":commits[1],"context_lines":0})).await;
+    let native = diff["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "Native.java")
+        .unwrap();
+    assert_eq!(native["affected_symbols"], json!(["Native.read", name]));
+}

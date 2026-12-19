@@ -43,3 +43,15 @@ The mixed fixture above uses the same files on both release builds. Median local
 | SQL | v1.4.0 | 57.48 | 11.07 | 38.26 | 38.87 | 27.58 | 45232 |
 
 Run `python3 scripts/benchmark.py --sql target/release/repodex` on v1.4.0 to add 300 SQL files with a CTE, join, UPDATE and INSERT SELECT plus a separate file with 5,000 adjacent VALUES inserts to the original Java fixture. Warm dependency search for `pay.orders` took 9.60 ms, including HTTP and JSON decoding. The benchmark checks that all 300 dependent files are counted before pagination. v1.3.0 lacks SQL dependency discovery. Small timing differences on the mixed fixture may reflect run-to-run variance.
+
+## v1.5.0 Java persistence
+
+Run the mixed benchmark above with v1.4.0 and v1.5.0 release builds. The second workload uses `python3 scripts/benchmark.py --persistence target/release/repodex` on v1.5.0. It adds one explicitly mapped entity and 300 repository interfaces to the original 1,500 Java files. Each interface declares a JPQL and a native query. The result filter excludes the entity file. All 300 repository files must be counted by the table dependency query.
+
+| Fixture | Version | Cold search (ms) | Warm search (ms) | Usages (ms) | Diff (ms) | Batch (ms) | RSS (KiB) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Mixed | v1.4.0 | 49.73 | 11.23 | 44.33 | 37.44 | 26.19 | 43408 |
+| Mixed | v1.5.0 | 49.33 | 11.78 | 43.46 | 37.01 | 26.57 | 47200 |
+| Persistence | v1.5.0 | 44.51 | 10.87 | 36.69 | 37.36 | 26.24 | 42688 |
+
+Median warm dependency latency was 10.25 ms for `pay.orders` over five local runs of nine requests. Timing and RSS vary between runs. The mixed fixture uses different inputs from the persistence fixture, so compare versions only within the mixed rows.
