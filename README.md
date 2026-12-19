@@ -68,14 +68,23 @@ Pin `resolved_commit` for follow-up reads. When `truncated` is true, narrow the 
 | Kotlin (`.kt`, `.kts`) | Classes, objects, functions, properties and type aliases | Explicit Java/Kotlin imports in either direction, aliases and wildcard candidates |
 | YAML (`.yaml`, `.yml`) | Mapping keys, nested paths and sequence items | Text search only |
 | XML (`.xml`, `.csproj`, `.props`, `.targets`, `.wsdl`) | Elements with optional id or name | Text search only |
-| SQL (`.sql`) | DDL tables, columns, views, functions, procedures, triggers and indexes | Text search only |
+| SQL (`.sql`) | DDL objects, columns and full DML statements | Table read/write candidates from statements and view queries |
 | Other text | Line reads and literal or regex search | No AST call-site classification |
 
 Copy `qualified_name` from the outline into `symbol_name` for reads, batch items and history. For example, use `Pay.Service.Read`, `server.ports[0].number`, `config.item[port]` or `pay.users.age`. YAML multi-document paths start with a zero-based document index. A literal dotted key uses bracket notation such as `app["a.b"]`. XML repeated siblings after the first receive numeric suffixes. YAML scalar values and XML text stay out of signatures. Reads return whole source lines, which may contain adjacent values.
 
-Search containers and tables as `struct`, leaf keys and columns as `field`, SQL routines as `function` and indexes as `constant`. Use text search for SQL references and configuration dependencies. Call-site filtering covers programming languages only. Use explicit line ranges for ambiguous overloads outside Java. The five new grammars are best effort, especially for templates, vendor SQL and generated files. No template execution, alias expansion or external entity resolution occurs. Each new index is limited to 2,048 symbols, 48 traversal levels and paths of about 512 bytes. Limit hits set `truncated` in symbol searches and require text or line reads for direct access. Diff annotations may be partial.
+Search containers and tables as `struct`, leaf keys and columns as `field`, SQL routines as `function` and indexes as `constant`. Use text search for embedded SQL and configuration dependencies. Call-site filtering covers programming languages only. Use explicit line ranges for ambiguous overloads outside Java. The five new grammars are best effort, especially for templates, vendor SQL and generated files. No template execution, alias expansion or external entity resolution occurs. Each new index is limited to 2,048 symbols, 48 traversal levels and paths of about 512 bytes. Limit hits set `truncated` in symbol searches and require text or line reads for direct access. Diff annotations may be partial.
 
 Import matches are candidates. Explicit query tokens can broaden path results. Wildcards may be unused, implicit Java references can be absent, and Go modules with the same directory suffix may overlap. Project aliases, dynamic loading, transitive re-exports and runtime dispatch require manual verification. Size limits also restrict coverage.
+
+### SQL review
+
+Use `get_file_outline` on a standalone `.sql` file. Top-level SELECT (including UNION), INSERT, UPDATE, DELETE and basic MERGE statements appear as `function` symbols. Copy the exact `qualified_name` into `symbol_name` for single reads, batch reads or history. A predicate-only change can affect the whole statement in a diff. Reads return full lines, so statements sharing a line may appear together.
+
+- Search for `UPDATE` with `kinds: ["function"]` and `path_glob: "**/*.sql"`. The first update to a table might be `pay.orders.UPDATE[0]`. Ordinals count per file, target spelling and operation. SELECT uses the first physical source encountered, including sources inside CTEs, or `SELECT[0]` if there is none. Pin the commit before reusing selectors.
+- Use `find_file_dependents` with a table or view definition path, or `query: "pay.orders"` and `path_glob: "**/*.sql"`. The path mode considers unqualified references as candidates. A qualified query matches that spelling only. A bare name can match several schemas. Unquoted comparisons ignore ASCII case. Preserve double quotes and case for quoted names.
+- Outline `imports` and dependency `matched_imports` carry deduplicated labels such as `READ SELECT pay.orders` and `WRITE UPDATE pay.orders`. Source relations include JOINs, nested queries and CTE bodies. CTE names and aliases are local. Verify candidates in source, especially for search paths, vendor syntax, views and migrations. Reads and writes describe syntactic roles, not database privileges or actual execution.
+- Consecutive simple INSERT VALUES statements on the same target share a range and count. Read groups over 400 lines in chunks. Signatures omit literal values. Review filters, join cardinality and transaction boundaries. SQL is never executed. Stored routine bodies, dynamic queries and column lineage are outside this analysis.
 
 ### Freshness and diagnostics
 
@@ -93,7 +102,7 @@ docker run --rm -p 8080:8080 \
   -e GIT_BASE_URL="https://git.example.com" \
   -e GIT_AUTH_TOKEN="your-pat-token" \
   -v repodex_data:/data \
-  docker.io/bishoku/repodex:v1.3.0
+  docker.io/bishoku/repodex:v1.4.0
 ```
 
 ### Docker Compose

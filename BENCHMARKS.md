@@ -31,3 +31,15 @@ Repeat the procedure above with v1.2.2 and v1.3.0 release builds on the same mac
 | Mixed | v1.3.0 | 48.06 | 11.53 | 42.4 | 38.63 | 28.05 | 44480 |
 
 The additional grammars increase the local release executable from about 20 to 42 MiB. These small fixtures measure the cost of broader indexing. Large SQL migrations and deeply nested configuration files may have different memory profiles.
+
+## v1.4.0 SQL statements and dependencies
+
+The mixed fixture above uses the same files on both release builds. Median local measurements across five alternating runs follow.
+
+| Fixture | Version | Cold search (ms) | Warm search (ms) | Usages (ms) | Diff (ms) | Batch (ms) | RSS (KiB) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Mixed | v1.3.0 | 55.67 | 13.47 | 49.06 | 41.31 | 29.74 | 44048 |
+| Mixed | v1.4.0 | 52.45 | 12.37 | 48.72 | 40.54 | 28.60 | 44512 |
+| SQL | v1.4.0 | 57.48 | 11.07 | 38.26 | 38.87 | 27.58 | 45232 |
+
+Run `python3 scripts/benchmark.py --sql target/release/repodex` on v1.4.0 to add 300 SQL files with a CTE, join, UPDATE and INSERT SELECT plus a separate file with 5,000 adjacent VALUES inserts to the original Java fixture. Warm dependency search for `pay.orders` took 9.60 ms, including HTTP and JSON decoding. The benchmark checks that all 300 dependent files are counted before pagination. v1.3.0 lacks SQL dependency discovery. Small timing differences on the mixed fixture may reflect run-to-run variance.

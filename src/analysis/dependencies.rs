@@ -38,6 +38,27 @@ fn relative(importer: &str, spec: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+// Unqualified names are candidates across schemas. Preserve quoted case and
+// never conflate two explicitly different schemas.
+fn table_matches(table: &str, query: &str) -> bool {
+    let eq = |a: &str, b: &str| {
+        if a.contains('"') || b.contains('"') {
+            a == b
+        } else {
+            a.eq_ignore_ascii_case(b)
+        }
+    };
+    if eq(table, query) {
+        return true;
+    }
+    if !query.contains('.') && !table.contains('"') {
+        return table
+            .rsplit_once('.')
+            .is_some_and(|(_, name)| eq(name, query));
+    }
+    false
+}
+
 impl Target {
     pub fn new(path: &str, index: &ParsedFileIndex) -> Self {
         let package = index.java.as_ref().and_then(|j| j.package.clone());
@@ -234,6 +255,25 @@ pub(crate) fn matched_imports(
     query: Option<&str>,
     tokens: &[String],
 ) -> Vec<String> {
+    if Lang::from_path(importer) == Lang::Sql {
+        return index
+            .imports
+            .iter()
+            .filter(|label| {
+                let Some(table) = label.splitn(3, ' ').nth(2) else {
+                    return false;
+                };
+                query.is_some_and(|q| table_matches(table, q))
+                    || target.is_some_and(|t| {
+                        t.lang == Lang::Sql
+                            && tokens.iter().any(|name| {
+                                table_matches(table, name) || table_matches(name, table)
+                            })
+                    })
+            })
+            .cloned()
+            .collect();
+    }
     index
         .imports
         .iter()

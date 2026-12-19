@@ -1,4 +1,5 @@
 //! Structural indexes only. Never evaluate templates, expand aliases or resolve XML entities.
+mod sql;
 use super::*;
 use SupportedLanguage as Lang;
 use SymbolKind as Kind;
@@ -43,7 +44,7 @@ pub(super) fn extract(
     };
     match lang {
         Lang::Yaml | Lang::Xml => idx.data(root, "", 0, out),
-        Lang::Sql => idx.sql(root, out),
+        Lang::Sql => idx.sql(root, imports, out),
         _ => idx.code(root, "", 0, imports, out),
     }
     idx.incomplete
@@ -181,52 +182,50 @@ impl<'a> Index<'a> {
         }
     }
 
-    fn sql(&mut self, root: Node<'_>, out: &mut Vec<SymbolNode>) {
-        for stmt in children(root).filter(|n| n.kind() == "statement") {
-            for ddl in children(stmt) {
-                let kind = match ddl.kind() {
-                    "create_table" | "create_view" | "create_materialized_view" | "alter_table" => {
-                        Kind::Struct
-                    }
-                    "create_function" | "create_procedure" | "create_trigger" => Kind::Function,
-                    "create_index" => Kind::Constant,
-                    _ => continue,
-                };
-                let reference = if ddl.kind() == "create_index" {
-                    child(ddl, "identifier")
-                } else {
-                    child(ddl, "object_reference")
-                };
-                let Some(reference) = reference else { continue };
-                let full = self.text(reference);
-                let (prefix, name) = full.rsplit_once('.').unwrap_or(("", full));
-                let sig = format!("{} {full}", ddl.kind().replace('_', " ").to_uppercase());
-                let Some(mut sym) = self.symbol(ddl, prefix, name, kind, sig) else {
-                    continue;
-                };
-                if let Some(cols) = child(ddl, "column_definitions") {
-                    for col in children(cols).filter(|c| c.kind() == "column_definition") {
-                        let Some(key) = col.child_by_field_name("name") else {
-                            continue;
-                        };
-                        let name = self.text(key);
-                        let ty = col
-                            .child_by_field_name("type")
-                            .map(|t| self.text(t))
-                            .unwrap_or("");
-                        if let Some(field) = self.symbol(
-                            col,
-                            &sym.qualified_name,
-                            name,
-                            Kind::Field,
-                            format!("{name} {ty}"),
-                        ) {
-                            sym.children.push(field)
-                        }
+    fn ddl(&mut self, stmt: Node<'_>, out: &mut Vec<SymbolNode>) {
+        for ddl in children(stmt) {
+            let kind = match ddl.kind() {
+                "create_table" | "create_view" | "create_materialized_view" | "alter_table" => {
+                    Kind::Struct
+                }
+                "create_function" | "create_procedure" | "create_trigger" => Kind::Function,
+                "create_index" => Kind::Constant,
+                _ => continue,
+            };
+            let reference = if ddl.kind() == "create_index" {
+                child(ddl, "identifier")
+            } else {
+                child(ddl, "object_reference")
+            };
+            let Some(reference) = reference else { continue };
+            let full = self.text(reference);
+            let (prefix, name) = full.rsplit_once('.').unwrap_or(("", full));
+            let sig = format!("{} {full}", ddl.kind().replace('_', " ").to_uppercase());
+            let Some(mut sym) = self.symbol(ddl, prefix, name, kind, sig) else {
+                continue;
+            };
+            if let Some(cols) = child(ddl, "column_definitions") {
+                for col in children(cols).filter(|c| c.kind() == "column_definition") {
+                    let Some(key) = col.child_by_field_name("name") else {
+                        continue;
+                    };
+                    let name = self.text(key);
+                    let ty = col
+                        .child_by_field_name("type")
+                        .map(|t| self.text(t))
+                        .unwrap_or("");
+                    if let Some(field) = self.symbol(
+                        col,
+                        &sym.qualified_name,
+                        name,
+                        Kind::Field,
+                        format!("{name} {ty}"),
+                    ) {
+                        sym.children.push(field)
                     }
                 }
-                out.push(sym);
             }
+            out.push(sym);
         }
     }
     fn code(
