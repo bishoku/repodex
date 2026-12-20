@@ -36,6 +36,7 @@ pub(super) fn extract(
     bytes: &[u8],
     imports: &mut Vec<String>,
     out: &mut Vec<SymbolNode>,
+    sql_refs: &mut Vec<(String, usize)>,
 ) -> bool {
     let mut idx = Index {
         bytes,
@@ -44,7 +45,7 @@ pub(super) fn extract(
     };
     match lang {
         Lang::Yaml | Lang::Xml => idx.data(root, "", 0, out),
-        Lang::Sql => idx.sql(root, imports, out),
+        Lang::Sql => idx.sql(root, imports, out, sql_refs),
         _ => idx.code(root, "", 0, imports, out),
     }
     idx.incomplete

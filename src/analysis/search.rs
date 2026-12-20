@@ -262,6 +262,80 @@ pub(crate) fn symbol_rank(
     None
 }
 
+/// Opt-in metadata queries retain the original declaration as the read selector.
+pub(crate) fn metadata_hit<'a>(
+    index: &'a ParsedFileIndex,
+    sym: &'a SymbolNode,
+    q: &str,
+    mode: MatchMode,
+    kinds: Option<&[SymbolKind]>,
+) -> Option<(Relevance, &'a str)> {
+    let java = index.java.as_ref()?;
+    if kinds.is_some_and(|k| !k.is_empty() && !k.contains(&sym.kind)) {
+        return None;
+    }
+    let rank = |name: &str, needle: &str| {
+        if name.eq_ignore_ascii_case(needle) {
+            Some(Relevance::Name)
+        } else if !matches!(mode, MatchMode::Exact)
+            && name
+                .as_bytes()
+                .get(..needle.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(needle.as_bytes()))
+        {
+            Some(Relevance::Prefix)
+        } else if matches!(mode, MatchMode::Substring)
+            && !needle.is_empty()
+            && name
+                .as_bytes()
+                .windows(needle.len())
+                .any(|s| s.eq_ignore_ascii_case(needle.as_bytes()))
+        {
+            Some(Relevance::Substring)
+        } else {
+            None
+        }
+    };
+    if let Some(needle) = q.strip_prefix('@') {
+        if needle.is_empty() {
+            return None;
+        }
+        return sym
+            .annotations
+            .iter()
+            .filter_map(|a| {
+                let name = a.strip_prefix('@')?.split(['(', ' ']).next()?;
+                rank(
+                    if needle.contains('.') {
+                        name
+                    } else {
+                        name.rsplit('.').next()?
+                    },
+                    needle,
+                )
+                .map(|r| (r, a.split(['(', ' ']).next().unwrap_or("")))
+            })
+            .min();
+    }
+    if !q.contains('/') || sym.java_method.is_none() {
+        return None;
+    }
+    java.spring
+        .as_ref()?
+        .routes
+        .get(&sym.lookup_name())?
+        .iter()
+        .filter_map(|route| {
+            let key = if q.starts_with('/') {
+                route.split_once(' ')?.1
+            } else {
+                route
+            };
+            Some((rank(key, q)?, route.as_str()))
+        })
+        .min()
+}
+
 /// Find the innermost AST symbol enclosing `line_1based`, returning its `qualified_name`.
 pub fn find_enclosing_symbol(symbols: &[SymbolNode], line_1based: usize) -> Option<String> {
     enclosing_in_flat(&flatten_symbols(symbols), line_1based)

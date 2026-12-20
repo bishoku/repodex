@@ -1,10 +1,12 @@
 //! File-local Java facts. No classpath, type inference or repository paths.
 pub(crate) mod persistence;
+pub(crate) mod spring;
 use super::*;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Default)]
 pub struct JavaFile {
+    pub(crate) spring: Option<Box<spring::Facts>>,
     pub(crate) persistence: Option<Box<persistence::Facts>>,
     pub package: Option<String>,
     pub imports: Vec<JavaImport>,
@@ -231,6 +233,7 @@ pub(super) fn extract_java(
                     mark_overloads(&mut children);
                 }
 
+                spring::collect(child, bytes, &qualified_name, &children, facts);
                 out.push(SymbolNode {
                     java_method: None,
                     name,

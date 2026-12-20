@@ -72,3 +72,37 @@ python3 scripts/benchmark.py --jdbc target/release/repodex
 | JDBC | JDBC | 50.82 | 11.67 | 42.20 | 40.81 | 30.97 | 42304 |
 
 Warm table dependency medians on the combined workload were 13.18 ms and 11.15 ms for SQL, and 13.34 ms and 11.56 ms for Java persistence, respectively. The dedicated JDBC workload took 11.02 ms for warm table dependency search. Only the combined rows are directly comparable. These are five-run local medians, with variation between runs. They do not establish production latency or a statistically significant speed change.
+
+## v1.7.0 Spring and database review
+
+Use the same optimized build settings on both revisions. The optional tokenizer runs outside the application.
+
+```sh
+python3 scripts/benchmark.py /path/to/v1.6.0 target/release/repodex
+python3 scripts/benchmark.py --mixed --sql --persistence --jdbc /path/to/v1.6.0 target/release/repodex
+uv run --with tiktoken==0.12.0 python scripts/benchmark_context.py /path/to/v1.6.0 target/release/repodex
+```
+
+The context fixture contains 300 controllers with eight handlers each and one DAO with two SELECT statements. Both versions use the same Git commit. The script checks that both workflows end with identical source text. Numbers count uncompressed REST response bodies using o200k_base. They exclude request arguments, MCP wrappers, system instructions, model output and any other agent calls.
+
+| Task | Calls 1.6 → 1.7 | Bytes 1.6 → 1.7 | Tokens 1.6 → 1.7 |
+|---|---|---|---|
+| Ordinary exact method search | 1 → 1 | 279 → 279 | 89 → 89 |
+| Locate a split GET route and read the handler | 3 → 2 | 2468 → 507 | 733 → 170 |
+| Table dependency alone | 1 → 1 | 226 → 240 | 68 → 73 |
+| Locate a JDBC statement by table and read it | 3 → 2 | 1296 → 472 | 370 → 150 |
+
+The route baseline searches the base path as text, inspects the outline and reads the selected method. The new workflow searches the composed route and reads the method. The JDBC baseline needs an outline after dependency search to select the correct query. Returning an exact selector adds five tokens to this dependency result and removes the outline step. These examples measure specific workflows. Savings vary with file size, the number of matches and whether an agent already has the outline.
+
+### Local performance
+
+The Java fixture contains 1,500 ordinary classes. Combined adds the mixed, SQL, persistence and JDBC fixtures. Java rows report five alternating server starts per binary. Combined rows pool ten starts per binary across two runs, reversing the binary argument order on the second run. The RSS sample follows each workload and excludes Git children. Local scheduling and cache state can cause run-to-run variation.
+
+| Fixture | Version | Cold search (ms) | Warm search (ms) | Usages (ms) | Diff (ms) | Batch (ms) | RSS (KiB) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Java | v1.6.0 | 45.31 | 11.90 | 40.15 | 40.81 | 29.08 | 36208 |
+| Java | v1.7.0 | 43.99 | 11.60 | 37.51 | 40.21 | 29.50 | 35680 |
+| Combined | v1.6.0 | 79.63 | 14.71 | 54.14 | 42.34 | 32.66 | 62656 |
+| Combined | v1.7.0 | 81.89 | 13.65 | 53.66 | 41.53 | 32.03 | 62840 |
+
+Combined warm dependency medians (v1.6.0 → v1.7.0) were 11.76 → 11.76 ms for SQL, 12.44 → 12.67 ms for JPA and 12.41 → 12.69 ms for JDBC. Combined cold search increased 2.8% overall. Individual five-start comparisons varied from 73.22 → 79.90 ms to 86.08 → 85.84 ms. These are local synthetic workloads with no Bitbucket latency.

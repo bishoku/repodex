@@ -15,6 +15,7 @@ pub enum SupportedLanguage {
     Yaml,
     Xml,
     Sql,
+    Properties,
     PlainText,
 }
 
@@ -38,6 +39,7 @@ impl SupportedLanguage {
             Some("kt" | "kts") => Self::Kotlin,
             Some("yaml" | "yml") => Self::Yaml,
             Some("xml" | "csproj" | "props" | "targets" | "wsdl") => Self::Xml,
+            Some("properties") => Self::Properties,
             Some("sql") => Self::Sql,
             _ => Self::PlainText,
         }
@@ -58,13 +60,13 @@ impl SupportedLanguage {
             Self::Yaml => "yaml",
             Self::Xml => "xml",
             Self::Sql => "sql",
-            Self::PlainText => "text",
+            Self::PlainText | Self::Properties => "text",
         }
     }
 
     /// Returns true if Tree-sitter structural analysis is supported for this language.
     pub fn is_ast_supported(&self) -> bool {
-        !matches!(self, Self::PlainText)
+        !matches!(self, Self::PlainText | Self::Properties)
     }
 
     pub fn supports_calls(self) -> bool {
@@ -72,7 +74,10 @@ impl SupportedLanguage {
     }
 
     pub fn supports_imports(self) -> bool {
-        !matches!(self, Self::PlainText | Self::Yaml | Self::Xml)
+        !matches!(
+            self,
+            Self::PlainText | Self::Properties | Self::Yaml | Self::Xml
+        )
     }
 
     // Tolerant indexing must not turn unsupported syntax into a push rejection.
@@ -104,7 +109,7 @@ impl SupportedLanguage {
             Self::Yaml => Some(tree_sitter_yaml::LANGUAGE.into()),
             Self::Xml => Some(tree_sitter_xml::LANGUAGE_XML.into()),
             Self::Sql => Some(tree_sitter_sequel::LANGUAGE.into()),
-            Self::PlainText => None,
+            Self::PlainText | Self::Properties => None,
         }
     }
 }

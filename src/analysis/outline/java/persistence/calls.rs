@@ -134,6 +134,43 @@ impl<'a, 't> Scope<'a, 't> {
         self.constants.get(key).copied()
     }
 
+    pub(super) fn external(&self, expr: Node<'t>, b: &[u8]) -> Option<String> {
+        let raw = node_text(expr, b);
+        if raw.len() > 512 {
+            return None;
+        }
+        match expr.kind() {
+            "identifier"
+                if self.local(raw, expr.start_byte()).is_none()
+                    && !self.constants.contains_key(raw) =>
+            {
+                self.imports
+                    .iter()
+                    .find(|i| i.is_static && !i.wildcard && i.path.rsplit('.').next() == Some(raw))
+                    .map(|i| i.path.clone())
+            }
+            "field_access" => {
+                let (ty, id) = raw.rsplit_once('.')?;
+                if ty == "this"
+                    || ty == self.class
+                    || self.local(ty, expr.start_byte()).is_some()
+                    || !ty.rsplit('.').next()?.starts_with(char::is_uppercase)
+                {
+                    return None;
+                }
+                if let Some(i) = self
+                    .imports
+                    .iter()
+                    .find(|i| !i.is_static && !i.wildcard && i.path.rsplit('.').next() == Some(ty))
+                {
+                    return Some(format!("{}.{id}", i.path));
+                }
+                Some(raw.into())
+            }
+            _ => None,
+        }
+    }
+
     fn receiver(&self, call: Node<'t>, b: &[u8]) -> Option<Receiver> {
         let object = field(call, "object", b);
         if let Some(local) = self.local(object, call.start_byte()) {
