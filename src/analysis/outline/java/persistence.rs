@@ -9,6 +9,8 @@ use std::sync::LazyLock;
 pub(crate) struct Facts {
     pub entities: Vec<Entity>,
     pub queries: Vec<Query>,
+    pub constants: Vec<Query>,
+    pub external: Vec<(String, String, bool)>,
     pub partial: bool,
 }
 
@@ -18,6 +20,7 @@ pub(crate) struct Entity {
     pub name: String,
     pub table: Option<String>,
     pub ids: Vec<String>,
+    pub fields: Vec<String>,
     pub columns: Vec<(String, String)>,
     pub joins: Vec<String>,
     pub relations: HashMap<String, String>,
@@ -25,16 +28,17 @@ pub(crate) struct Entity {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Query {
-    pub owner: String,
     pub op: String,
     pub native: Vec<String>,
+    pub selector: String,
+    pub columns: Vec<String>,
     pub jdbc: bool,
     pub roots: Vec<String>,
     pub properties: Vec<(String, String)>,
     pub joins: Vec<(String, String)>,
 }
 
-fn nodes(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+pub(super) fn nodes(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
     let mut cursor = n.walk();
     let mut more = cursor.goto_first_child();
     std::iter::from_fn(move || {
@@ -49,24 +53,24 @@ fn nodes(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
     })
 }
 
-fn field<'a>(n: Node<'_>, key: &str, b: &'a [u8]) -> &'a str {
+pub(super) fn field<'a>(n: Node<'_>, key: &str, b: &'a [u8]) -> &'a str {
     n.child_by_field_name(key)
         .map(|v| node_text(v, b))
         .unwrap_or("")
 }
 
-fn annotations(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+pub(super) fn annotations(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
     nodes(n)
         .filter(|c| c.kind() == "modifiers")
         .flat_map(nodes)
         .filter(|a| matches!(a.kind(), "annotation" | "marker_annotation"))
 }
 
-fn kind<'a>(n: Node<'_>, b: &'a [u8]) -> &'a str {
+pub(super) fn kind<'a>(n: Node<'_>, b: &'a [u8]) -> &'a str {
     field(n, "name", b).rsplit('.').next().unwrap_or("")
 }
 
-fn arg<'t>(a: Node<'t>, key: &str, b: &[u8]) -> Option<Node<'t>> {
+pub(super) fn arg<'t>(a: Node<'t>, key: &str, b: &[u8]) -> Option<Node<'t>> {
     nodes(a.child_by_field_name("arguments")?).find_map(|v| {
         if v.kind() == "element_value_pair" {
             if field(v, "key", b) == key {
@@ -80,7 +84,7 @@ fn arg<'t>(a: Node<'t>, key: &str, b: &[u8]) -> Option<Node<'t>> {
     })
 }
 
-fn literal(n: Node<'_>, b: &[u8]) -> Option<String> {
+pub(super) fn literal(n: Node<'_>, b: &[u8]) -> Option<String> {
     if n.kind() != "string_literal" {
         return None;
     }
@@ -110,7 +114,7 @@ fn literal(n: Node<'_>, b: &[u8]) -> Option<String> {
     Some(out)
 }
 
-fn value(a: Node<'_>, key: &str, b: &[u8]) -> Option<String> {
+pub(super) fn value(a: Node<'_>, key: &str, b: &[u8]) -> Option<String> {
     literal(arg(a, key, b)?, b).filter(|s| !s.is_empty())
 }
 
@@ -148,6 +152,13 @@ fn mapping(n: Node<'_>, owner: &str, b: &[u8]) -> Option<Entity> {
         };
         if annotations(item).any(|a| kind(a, b) == "Transient") {
             continue;
+        }
+        if !nodes(item).filter(|n| n.kind() == "modifiers").any(|n| {
+            node_text(n, b)
+                .split_whitespace()
+                .any(|m| matches!(m, "static" | "transient"))
+        }) {
+            e.fields.push(property.clone());
         }
         for a in annotations(item) {
             match kind(a, b) {
@@ -220,21 +231,22 @@ static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?s)'(?:''|[^'])*'|"(?:""|[^"])*"|--[^\n]*|/\*.*?\*/|::|:[\w$]+|\?[0-9]+|[\w$]+(?:\.[\w$]+)*|[(),]"#).unwrap()
 });
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Source {
     Jpql,
     Native,
     Jdbc,
 }
 
-fn analyze(sql: &str, source: Source, owner: String) -> Option<Query> {
+fn analyze(sql: &str, source: Source, selector: String) -> Option<Query> {
     if sql.contains("#{") || sql.contains("${") || sql.len() > 65536 {
         return None;
     }
     let mut q = Query {
-        owner,
         op: String::new(),
         native: vec![],
+        selector,
+        columns: vec![],
         jdbc: source == Source::Jdbc,
         roots: vec![],
         properties: vec![],
@@ -268,6 +280,12 @@ fn analyze(sql: &str, source: Source, owner: String) -> Option<Query> {
         }
         q.op = statement.name.clone();
         q.native = index.imports;
+        q.columns = index
+            .sql_refs
+            .into_iter()
+            .map(|(s, _)| s)
+            .filter(|s| s.starts_with("READ COLUMN ") || s.starts_with("WRITE COLUMN "))
+            .collect();
     } else {
         let words: Vec<_> = TOKENS
             .find_iter(sql)
@@ -340,6 +358,53 @@ fn analyze(sql: &str, source: Source, owner: String) -> Option<Query> {
 enum Pass {
     Jpa,
     Jdbc,
+    Constants,
+}
+
+// Discard the memo at the end of each file. Charge rejected input separately
+// so a malformed statement cannot consume the whole valid SQL allowance.
+struct Budget {
+    valid: usize,
+    rejected: usize,
+    attempts: usize,
+    memo: HashMap<(Source, String), Option<Query>>,
+}
+impl Budget {
+    fn query(
+        &mut self,
+        sql: String,
+        source: Source,
+        owner: &str,
+        partial: &mut bool,
+    ) -> Option<Query> {
+        if sql.trim().is_empty() {
+            return None;
+        }
+        if sql.len() > 65536 || sql.len() > self.valid || self.attempts == 0 {
+            *partial = true;
+            return None;
+        }
+        self.attempts -= 1;
+        let len = sql.len();
+        let key = (source, sql);
+        let mut q = if let Some(q) = self.memo.get(&key) {
+            q.clone()?
+        } else {
+            if self.rejected == 0 {
+                *partial = true;
+                return None;
+            }
+            let parsed = analyze(&key.1, source, String::new());
+            if parsed.is_none() {
+                self.rejected = self.rejected.saturating_sub(len)
+            }
+            self.memo.insert(key, parsed.clone());
+            parsed?
+        };
+        self.valid -= len;
+        q.selector = owner.into();
+        Some(q)
+    }
 }
 
 struct Collector<'a, 't> {
@@ -347,24 +412,33 @@ struct Collector<'a, 't> {
     scope: calls::Scope<'a, 't>,
     pass: Pass,
     facts: &'a mut Facts,
-    remaining: &'a mut usize,
+    remaining: &'a mut Budget,
 }
 
 impl<'t> Collector<'_, 't> {
     fn add(&mut self, expr: Node<'t>, source: Source, owner: &str, out: &mut Vec<SymbolNode>) {
-        if self.facts.queries.len() >= 256 || *self.remaining == 0 {
+        if self.facts.queries.len() >= 256 || self.remaining.valid == 0 {
             self.facts.partial = true;
             return;
         }
         let Some(sql) = static_text(expr, self.bytes, &self.scope, 0, &mut 128) else {
+            if source != Source::Jpql {
+                if let Some(key) = self.scope.external(expr, self.bytes) {
+                    if self.facts.external.len() < 256 {
+                        self.facts
+                            .external
+                            .push((key, owner.into(), source == Source::Jdbc))
+                    } else {
+                        self.facts.partial = true
+                    }
+                }
+            }
             return;
         };
-        if sql.len() > *self.remaining || sql.len() > 65536 {
-            self.facts.partial = true;
-            return;
-        }
-        *self.remaining -= sql.len();
-        let Some(q) = analyze(&sql, source, owner.into()) else {
+        let Some(mut q) = self
+            .remaining
+            .query(sql, source, owner, &mut self.facts.partial)
+        else {
             return;
         };
         let native = source != Source::Jpql;
@@ -383,10 +457,11 @@ impl<'t> Collector<'_, 't> {
         } else {
             q.roots.join(", ")
         };
+        q.selector = format!("{owner}.{prefix}.{}[{ordinal}]", q.op);
         out.push(SymbolNode {
             java_method: None,
             name: q.op.clone(),
-            qualified_name: format!("{owner}.{prefix}.{}[{ordinal}]", q.op),
+            qualified_name: q.selector.clone(),
             kind: SymbolKind::Function,
             signature: format!("{prefix} {} {targets}", q.op)
                 .chars()
@@ -438,7 +513,7 @@ fn scan(
     b: &[u8],
     symbols: &mut [SymbolNode],
     facts: &mut Facts,
-    remaining: &mut usize,
+    remaining: &mut Budget,
     imports: &[JavaImport],
     pass: Pass,
 ) {
@@ -490,6 +565,42 @@ fn scan(
                 }
             }
         }
+        if pass == Pass::Constants {
+            let mut constants: Vec<_> = scope.constants.iter().collect();
+            constants.sort_unstable_by_key(|(_, v)| v.start_byte());
+            for (id, &expr) in constants {
+                let Some(decl) = expr.parent().and_then(|d| d.parent()) else {
+                    continue;
+                };
+                if decl.kind() != "constant_declaration"
+                    && !nodes(decl)
+                        .filter(|n| n.kind() == "modifiers")
+                        .any(|n| node_text(n, b).split_whitespace().any(|m| m == "public"))
+                {
+                    continue;
+                }
+                if facts.constants.len() + facts.queries.len() >= 256 {
+                    facts.partial = true;
+                    break;
+                }
+                let Some(sql) = static_text(expr, b, &scope, 0, &mut 128) else {
+                    continue;
+                };
+                if !sql.split_whitespace().next().is_some_and(|s| {
+                    matches!(
+                        s.to_ascii_uppercase().as_str(),
+                        "SELECT" | "UPDATE" | "WITH" | "DELETE" | "INSERT" | "MERGE"
+                    )
+                }) {
+                    continue;
+                }
+                let key = qualify(Some(&sym.qualified_name), id);
+                if let Some(q) = remaining.query(sql, Source::Jdbc, &key, &mut facts.partial) {
+                    facts.constants.push(q)
+                }
+            }
+            continue;
+        }
         let mut collector = Collector {
             bytes: b,
             scope,
@@ -522,7 +633,12 @@ pub(crate) fn extract(
     imports: &[JavaImport],
 ) -> Option<Box<Facts>> {
     let mut facts = Facts::default();
-    let mut remaining = 524288;
+    let mut remaining = Budget {
+        valid: 524288,
+        rejected: 131072,
+        attempts: 512,
+        memo: HashMap::new(),
+    };
     // Preserve native SQL selector ordinals and reserve the existing file
     // budget for JPA first, even when JDBC occurs earlier in the source.
     if source.contains("Query") || source.contains("Queries") || source.contains("Entity") {
@@ -547,8 +663,25 @@ pub(crate) fn extract(
             Pass::Jdbc,
         );
     }
-    (facts.partial || !facts.entities.is_empty() || !facts.queries.is_empty())
-        .then(|| Box::new(facts))
+    if source.contains("String")
+        && (source.contains("static") && source.contains("final") || source.contains("interface"))
+    {
+        scan(
+            root,
+            source.as_bytes(),
+            symbols,
+            &mut facts,
+            &mut remaining,
+            imports,
+            Pass::Constants,
+        );
+    }
+    (facts.partial
+        || !facts.constants.is_empty()
+        || !facts.external.is_empty()
+        || !facts.entities.is_empty()
+        || !facts.queries.is_empty())
+    .then(|| Box::new(facts))
 }
 
 #[cfg(test)]
@@ -673,5 +806,33 @@ class A {
         )
         .unwrap();
         assert_eq!(q.native, ["READ SELECT t"]);
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_good_and_bad_sql_parse_once_per_file() {
+        let before = PARSES.get();
+        let idx = parse_file_index(
+            "A.java",
+            r#"import org.springframework.jdbc.core.JdbcTemplate;
+class A {
+ JdbcTemplate db;
+ void run(){
+   db.execute("DELETE FROM bad WHERE (");
+   db.execute("DELETE FROM bad WHERE (");
+   db.execute("DELETE FROM logs");
+   db.execute("DELETE FROM logs");
+ }
+}"#,
+        );
+        assert_eq!(PARSES.get() - before, 3);
+        let facts = idx.java.unwrap().persistence.unwrap();
+        assert_eq!(facts.queries.len(), 2);
+        assert_eq!(facts.queries[1].selector, "A.run.SQL.DELETE[1]");
+        assert!(!facts.partial);
     }
 }

@@ -59,14 +59,15 @@ Pin `resolved_commit` for follow-up reads. When `truncated` is true, narrow the 
 
 | Language | Structural analysis | Import matching with a target path |
 |---|---|---|
-| Java | Types, records, annotations, members and overloads | Package-qualified types, static imports and wildcard candidates |
+| Java | Types, records, annotations, members and overloads | Imports, direct type references, Spring injection and implementation candidates |
 | Go | Types, interfaces, methods, functions and declarations | Package directory suffixes, including grouped and aliased imports |
 | TypeScript, TSX, JavaScript, JSX | Classes, functions, bindings and exports | Relative imports, re-exports, index files and static require |
 | Python | Classes, methods and functions | Dotted and relative imports, including package initializers |
 | Rust | Modules, types, traits, functions and variants | Identifier-boundary matching on use statements |
 | C# (`.cs`) | Namespaces, types, records, constructors, methods, properties, fields and attributes | Namespace, static and alias using directives |
 | Kotlin (`.kt`, `.kts`) | Classes, objects, functions, properties and type aliases | Explicit Java/Kotlin imports in either direction, aliases and wildcard candidates |
-| YAML (`.yaml`, `.yml`) | Mapping keys, nested paths and sequence items | Text search only |
+| YAML (`.yaml`, `.yml`) | Mapping keys, nested paths and sequence items | Configuration key queries |
+| Properties (`.properties`) | Text reads | Literal configuration key queries |
 | XML (`.xml`, `.csproj`, `.props`, `.targets`, `.wsdl`) | Elements with optional id or name | Text search only |
 | SQL (`.sql`) | DDL objects, columns and full DML statements | Table read/write candidates from statements and view queries |
 | Other text | Line reads and literal or regex search | No AST call-site classification |
@@ -76,6 +77,23 @@ Copy `qualified_name` from the outline into `symbol_name` for reads, batch items
 Search containers and tables as `struct`, leaf keys and columns as `field`, SQL routines as `function` and indexes as `constant`. Use text search for dynamic queries and configuration dependencies. Call-site filtering covers programming languages only. Use explicit line ranges for ambiguous overloads outside Java. The five new grammars are best effort, especially for templates, vendor SQL and generated files. No template execution, alias expansion or external entity resolution occurs. Each new index is limited to 2,048 symbols, 48 traversal levels and paths of about 512 bytes. Limit hits set `truncated` in symbol searches and require text or line reads for direct access. Diff annotations may be partial.
 
 Import matches are candidates. Explicit query tokens can broaden path results. Wildcards may be unused, implicit Java references can be absent, and Go modules with the same directory suffix may overlap. Project aliases, dynamic loading, transitive re-exports and runtime dispatch require manual verification. Size limits also restrict coverage.
+
+### Spring application review
+
+The Java analyzer targets Spring Framework 6+ and Spring Boot 3+ source patterns. It uses the existing Java tree and a commit-scoped dependency scan. No build, classpath, runtime or version detector is required.
+
+| Task | Tool and input | Evidence |
+|---|---|---|
+| Find a controller handler | `search_symbols` with `query: "GET /api/orders/{id}"`, `match_mode: "exact"`, `kinds: ["method"]` | Declared route in the signature and a Java read selector |
+| Find annotations | `search_symbols` with `query: "@Transactional"`, `match_mode: "exact"` | Declarations with that syntactic annotation name, including custom annotations |
+| Locate consumers | `find_file_dependents` with `path: "src/main/java/pay/Payment.java"` | Direct `IMPLEMENTS`, `EXTENDS`, `TYPE`, `INJECT` and `BEAN` references |
+| Check property impact | `find_file_dependents` with `query: "payment.retry-count"` | YAML and properties keys, Java `@Value` placeholders, configuration prefixes and simple fields |
+
+- Search by path alone for all verbs. Routes combine literal class and method paths on directly annotated controllers. `ANY` indicates no explicit verb. A method appears once with one matching route. Inspect its annotations for alternatives, headers, versions and conditions. Route templates preserve placeholders. External routing, custom composed annotations and functional routers require source review.
+- Annotation searches use the name written in source. Use a short name for imported annotations. Search `@Service`, `@Component`, `@Bean`, `@Scheduled` or an internal annotation, then batch read only the relevant declarations. Route and injection extraction additionally checks imports or qualified types.
+- Injection evidence covers typed fields, annotated methods, bean parameters and single constructors on components. Lombok constructor candidates are marked explicitly. Check qualifiers, active profiles, test fixtures and module boundaries before inferring runtime behavior. Filter results with `path_glob` as needed.
+- Configuration matches compare keys case-insensitively and ignore hyphens. Simple properties files support literal keys only. No value resolution, environment lookup or profile selection occurs. Key matches omit values. Ordinary source reads and declaration outlines may contain secrets.
+- Dependency labels are human-readable evidence. New SQL labels can include a complete selector. Use the returned file path and selector for reads at the same SHA. Java and SQL dependency results are limited to 64 labels per file. When `truncated` is set, narrow the query or inspect source.
 
 ### SQL review
 
@@ -97,6 +115,13 @@ Use `find_file_dependents` with a DDL path, entity path or table name such as `p
 - JDBC and JPA calls can reference static local String or var initializers. A reassignment anywhere in the method excludes that local. Plain JdbcTemplate batches also accept static String arrays or multiple SQL arguments. Each statement is analyzed independently. Malformed JDBC statements, callbacks without explicit SQL, dynamic fragments and cross-file constants may be absent. Use text search to check omissions.
 - JPQL/HQL analysis covers basic SELECT/FROM, UPDATE, DELETE and direct association joins including JOIN FETCH. Verify candidates against source. No classpath or receiver type inference, naming strategy execution, dynamic SQL, SpEL evaluation, Criteria API or runtime SQL generation. Unsupported expressions may be absent. Up to 256 queries, 64 KiB per expression and 512 KiB of analyzed query text per Java file. Use text search for missed references.
 
+### Database impact candidates
+
+- For a column change, try `find_file_dependents(query: "pay.orders.status")`. Flat SQL statements, native queries and JDBC calls can expose `READ COLUMN` and `WRITE COLUMN` references. Qualified aliases can disambiguate joins. Unqualified columns with multiple sources, nested scopes, CTEs and star expansion are omitted from column resolution. Check table-level matches too.
+- For Java references to a public static final SQL string or interface constant, an explicit import, static import or same-package reference can connect a caller to a constant in another file. Read the caller and the field separately. Duplicate definitions are ambiguous. Dynamic expressions and cross-file concatenation are outside this analysis.
+- Spring Data candidates require a direct JpaRepository, CrudRepository or PagingAndSortingRepository base, an explicitly mapped table and recognizable direct entity properties. Simple find/read/get/search/count/exists/delete/remove methods, And/Or predicates, In, Between, IsNull, Like, Containing and one OrderBy property are supported. Verify generated behavior in the application.
+- Embedded parsing memoizes repeated statements within one file. Rejected input has a separate 128 KiB allowance and total attempts are capped at 512. A budget hit marks analysis partial. Unsupported SQL may be absent even when the limit is not reached.
+
 ### Freshness and diagnostics
 
 Moving refs refresh on demand after `SYNC_TTL_SECONDS` (30 seconds by default). There is no background poll. Replicas refresh independently. For consistent reads, reuse the first `resolved_commit` as `git_ref`. For PRs, pin both `base_commit` and `head_commit` as `base_ref` and `head_ref` when narrowing a diff. Full tree listings share a process-local cache keyed by repository and resolved SHA, weighted to approximately 32 MiB with ten minutes of idle expiry. A new commit gets a separate entry. Targeted reads can bypass the cache. Parsed indexes are shared by blob and grammar.
@@ -113,7 +138,7 @@ docker run --rm -p 8080:8080 \
   -e GIT_BASE_URL="https://git.example.com" \
   -e GIT_AUTH_TOKEN="your-pat-token" \
   -v repodex_data:/data \
-  docker.io/bishoku/repodex:v1.6.0
+  docker.io/bishoku/repodex:v1.7.0
 ```
 
 ### Docker Compose

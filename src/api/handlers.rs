@@ -590,7 +590,7 @@ impl ScanEntry {
 
 /// Search AST symbol definitions across all supported source files in the repository, ignoring comments and strings.
 ///
-/// Search YAML/XML containers and SQL tables as struct, keys and columns as field, SQL operations and embedded Java queries such as SELECT as function. Use exact for known names, substring for discovery. For Java overloads, reuse the returned line range or specify parameter types. Narrow truncated results with kinds or path_glob. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
+/// For Java try @Transactional, /orders or GET /orders/{id} (method). Use exact for one annotation or route. Results point to declarations, not runtime routing. Search YAML/XML containers and SQL tables as struct, keys and columns as field, SQL operations and embedded Java queries such as SELECT as function. Use exact for known names, substring for discovery. For Java overloads, reuse the returned line range or specify parameter types. Narrow truncated results with kinds or path_glob. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
 #[utoipa::path(
     post,
     path = "/v1/code/symbols",
@@ -656,28 +656,42 @@ pub async fn exec_search_symbols(
 
     let (total_matches, matches, incomplete) = tokio::task::spawn_blocking(move || {
         let selector = search::SymbolQuery::new(&query);
+        let metadata = query.starts_with('@') || query.contains('/');
         let indexing = crate::timing::Timer::start("symbols.index");
-        let indexed: Vec<_> = candidate_entries
+        let mut indexed: Vec<_> = candidate_entries
             .par_iter()
             .filter_map(|item| Some((item.file.path.as_str(), item.index(&cache, &fetched_blobs)?)))
             .collect();
+        // Rank by file number to avoid copying paths and metadata into every hit.
+        if !indexed.is_sorted_by_key(|(path, _)| *path) {
+            indexed.sort_unstable_by_key(|(path, _)| *path);
+        }
         drop(indexing);
         let _ranking = crate::timing::Timer::start("symbols.rank");
         // Borrow from retained indexes. Break same-line ties in AST order,
         // matching the previous stable sort even across parallel workers.
         let mut hits: Vec<_> = indexed
             .par_iter()
-            .flat_map_iter(|(path, index)| {
+            .enumerate()
+            .flat_map_iter(|(file, (_, index))| {
                 let name = selector.in_file(index);
                 search::flatten_symbols(&index.symbols)
                     .into_iter()
                     .enumerate()
                     .filter_map(|(ordinal, sym)| {
-                        if !selector.accepts(index, sym) {
+                        if !metadata && !selector.accepts(index, sym) {
                             return None;
                         }
-                        let rank = search::symbol_rank(sym, name, match_mode, kinds.as_deref())?;
-                        Some(((rank, *path, sym.start_line, ordinal), sym))
+                        let normal =
+                            || search::symbol_rank(sym, name, match_mode, kinds.as_deref());
+                        let rank = if metadata {
+                            search::metadata_hit(index, sym, &query, match_mode, kinds.as_deref())
+                                .map(|(r, _)| r)
+                                .or_else(normal)?
+                        } else {
+                            normal()?
+                        };
+                        Some(((rank, file, sym.start_line, ordinal), sym))
                     })
                     .collect::<Vec<_>>()
             })
@@ -690,14 +704,31 @@ pub async fn exec_search_symbols(
         hits.sort_unstable_by_key(|hit| hit.0);
         let matches = hits
             .into_iter()
-            .map(|((_, path, _, _), sym)| SymbolMatch {
-                path: path.to_owned(),
-                name: sym.name.clone(),
-                qualified_name: sym.qualified_name.clone(),
-                kind: sym.kind,
-                signature: sym.signature.clone(),
-                start_line: sym.start_line,
-                end_line: sym.end_line,
+            .map(|((_, file, _, _), sym)| {
+                let (path, index) = &indexed[file];
+                let context = if metadata {
+                    search::metadata_hit(index, sym, &query, match_mode, kinds.as_deref())
+                        .map(|(_, s)| s)
+                } else {
+                    None
+                };
+                SymbolMatch {
+                    path: (*path).to_owned(),
+                    name: sym.name.clone(),
+                    qualified_name: if context.is_some() {
+                        sym.lookup_name()
+                    } else {
+                        sym.qualified_name.clone()
+                    },
+                    kind: sym.kind,
+                    signature: match context {
+                        Some(a) if a.starts_with('@') => format!("{} {}", a, sym.lookup_name()),
+                        Some(route) => route.into(),
+                        None => sym.signature.clone(),
+                    },
+                    start_line: sym.start_line,
+                    end_line: sym.end_line,
+                }
             })
             .collect();
         (
@@ -705,6 +736,11 @@ pub async fn exec_search_symbols(
             matches,
             indexed.iter().any(|(_, idx)| {
                 idx.incomplete
+                    || idx
+                        .java
+                        .as_ref()
+                        .and_then(|j| j.spring.as_ref())
+                        .is_some_and(|f| f.partial)
                     || idx
                         .java
                         .as_ref()
@@ -1298,7 +1334,7 @@ pub async fn exec_code_history(
 
 /// Find files whose import/use statements reference a target file, module, or symbol.
 ///
-/// Import matching is heuristic. Includes C# using directives and Java/Kotlin imports. Use a SQL definition path, Java entity path or table query. Omit path_glob for cross-language results. Check JPA, JDBC, NATIVE_SQL and JPQL candidates against the declarations. Inspect READ and WRITE candidates in matched_imports. Excludes XML and YAML dependency resolution. Pass path for module context or query for token search. Verify candidates and use find_code_usages for implicit references. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
+/// Import matching is heuristic. Includes C# using directives and Java/Kotlin imports. Use a SQL definition path, Java entity path or table query. Omit path_glob for cross-language results. Check JPA, JDBC, NATIVE_SQL and JPQL candidates against the declarations. Inspect READ and WRITE candidates in matched_imports. Try table.column, a Spring property key (including YAML and properties), or a Java type path for injection and implementation candidates. Verify candidates in source. Pass path for module context or query for token search. Use find_code_usages for dynamic references. Reuse the full resolved_commit SHA as git_ref across follow-up reads.
 #[utoipa::path(
     post,
     path = "/v1/code/dependents",
@@ -1415,7 +1451,12 @@ pub async fn exec_find_file_dependents(
                 return false;
             }
             let lang = SupportedLanguage::from_path(&e.path);
-            lang.supports_imports()
+            (lang.supports_imports()
+                || (explicit_query.is_some()
+                    && matches!(
+                        lang,
+                        SupportedLanguage::Yaml | SupportedLanguage::Properties
+                    )))
                 && (explicit_query.is_some() || target.as_ref().is_none_or(|t| t.can_import(lang)))
                 && e.size_bytes.map(|s| s <= max_bytes).unwrap_or(true)
                 && (match_optional_glob(glob_matcher.as_ref(), &e.path)
@@ -1457,7 +1498,14 @@ pub async fn exec_find_file_dependents(
                 if !match_optional_glob(glob_matcher.as_ref(), &entry.path) {
                     return None;
                 }
-                if (index.incomplete && index.language == "sql")
+                if index.config_keys.len() > 2048
+                    || index.sql_refs.len() > 4096
+                    || index
+                        .java
+                        .as_ref()
+                        .and_then(|j| j.spring.as_ref())
+                        .is_some_and(|f| f.partial)
+                    || (index.incomplete && matches!(index.language.as_str(), "sql" | "yaml"))
                     || index
                         .java
                         .as_ref()
@@ -1483,6 +1531,10 @@ pub async fn exec_find_file_dependents(
                     if !matched_imports.contains(&label) {
                         matched_imports.push(label)
                     }
+                }
+                if matched_imports.len() > 64 && matches!(index.language.as_str(), "java" | "sql") {
+                    matched_imports.truncate(64);
+                    partial.store(true, Ordering::Relaxed);
                 }
                 if matched_imports.is_empty() {
                     None

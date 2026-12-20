@@ -115,12 +115,110 @@ impl<'s> Sources<'s> {
     }
 }
 
+// Only resolve flat statements. Nested scopes, star expansion and output
+// aliases require lineage information that the current snapshot cannot prove.
+fn columns(
+    stmt: Node<'_>,
+    idx: &Index<'_>,
+    target: Option<Node<'_>>,
+    labels: &mut BTreeSet<String>,
+) {
+    let mut tables = Vec::new();
+    let mut fields = Vec::new();
+    let mut aliases = Vec::new();
+    let mut ambiguous = false;
+    visit_named(stmt, |n| {
+        if ambiguous {
+            return;
+        }
+        match n.kind() {
+            "statement" if n != stmt => ambiguous = true,
+            "cte" | "subquery" | "set_operation" | "keyword_merge" => ambiguous = true,
+            "relation" => {
+                if let Some(t) = child(n, "object_reference") {
+                    let table = idx.text(t);
+                    let alias = n
+                        .child_by_field_name("alias")
+                        .map(|a| idx.text(a))
+                        .unwrap_or_else(|| table.rsplit('.').next().unwrap_or(table));
+                    tables.push((alias, table));
+                } else {
+                    ambiguous = true
+                }
+            }
+            "term" => {
+                if let Some(a) = n.child_by_field_name("alias") {
+                    aliases.push(idx.text(a))
+                }
+            }
+            "field" | "column" => fields.push(n),
+            _ => {}
+        }
+        ambiguous |= tables.len() > 32 || fields.len() > 512 || aliases.len() > 128;
+    });
+    if ambiguous {
+        return;
+    }
+    if let Some(t) = target {
+        if tables.is_empty() {
+            let table = idx.text(t);
+            tables.push((table.rsplit('.').next().unwrap_or(table), table))
+        }
+    }
+    let same = |a: &str, b: &str| {
+        if a.contains('"') || b.contains('"') {
+            a == b
+        } else {
+            a.eq_ignore_ascii_case(b)
+        }
+    };
+    for f in fields {
+        let Some(parent) = f.parent() else { continue };
+        let insert = f.kind() == "column" && parent.parent().is_some_and(|p| p.kind() == "insert");
+        let write = insert
+            || parent.kind() == "assignment" && parent.child_by_field_name("left") == Some(f);
+        let Some(id) = f
+            .child_by_field_name("name")
+            .or_else(|| child(f, "identifier"))
+        else {
+            continue;
+        };
+        let col = idx.text(id);
+        let table = if write {
+            let Some(t) = target else { continue };
+            idx.text(t)
+        } else if let Some(q) = child(f, "object_reference") {
+            let prefix = idx.text(q);
+            let mut matched = tables
+                .iter()
+                .filter(|(alias, t)| same(alias, prefix) || same(t, prefix));
+            let Some((_, table)) = matched.next() else {
+                continue;
+            };
+            if matched.next().is_some() {
+                continue;
+            }
+            *table
+        } else {
+            if tables.len() != 1 || aliases.iter().any(|a| same(a, col)) {
+                continue;
+            }
+            tables[0].1
+        };
+        if col.len() + table.len() <= 512 {
+            let role = if write { "WRITE" } else { "READ" };
+            labels.insert(format!("{role} COLUMN {table}.{col}"));
+        }
+    }
+}
+
 impl Index<'_> {
     pub(super) fn sql(
         &mut self,
         root: Node<'_>,
         imports: &mut Vec<String>,
         out: &mut Vec<SymbolNode>,
+        sql_refs: &mut Vec<(String, usize)>,
     ) {
         let mut refs = BTreeSet::new();
         let mut counts = HashMap::new();
@@ -160,11 +258,12 @@ impl Index<'_> {
                 .map(|t| self.text(t))
                 .or_else(|| sources.reads.first().copied())
                 .unwrap_or("");
+            let mut labels = BTreeSet::new();
             for (op, table) in sources.writes {
-                refs.insert(format!("WRITE {op} {table}"));
+                labels.insert(format!("WRITE {op} {table}"));
             }
             if target.is_some() {
-                refs.insert(format!("WRITE {op} {table}"));
+                labels.insert(format!("WRITE {op} {table}"));
             }
             for source in &sources.reads {
                 let label = if op == "MERGE" {
@@ -172,17 +271,39 @@ impl Index<'_> {
                 } else {
                     "READ SELECT"
                 };
-                refs.insert(format!("{label} {source}"));
+                labels.insert(format!("{label} {source}"));
             }
+            refs.extend(labels.iter().cloned());
             // Group adjacent VALUES statements only. INSERT SELECT and scalar
             // subqueries retain independent selectors and source ranges.
             let simple = bulk && !sources.complex && sources.reads.is_empty();
             if simple {
                 if let Some((last, count)) = previous {
                     if last == table {
+                        let ordinal = out.len() - 1;
                         let sym = out.last_mut().unwrap();
                         sym.end_line = stmt.end_position().row + 1;
                         sym.signature = format!("INSERT INTO {table} ({} statements)", count + 1);
+                        if sql_refs.len() < 4097
+                            && child(stmt, "insert")
+                                .and_then(|n| child(n, "list"))
+                                .is_some_and(|n| child(n, "column").is_some())
+                        {
+                            columns(stmt, self, target, &mut labels);
+                            for label in labels {
+                                if sql_refs.len() >= 4097 {
+                                    break;
+                                }
+                                if !sql_refs
+                                    .iter()
+                                    .rev()
+                                    .take_while(|(_, s)| *s == ordinal)
+                                    .any(|(l, _)| l == &label)
+                                {
+                                    sql_refs.push((label, ordinal))
+                                }
+                            }
+                        }
                         previous = Some((last, count + 1));
                         continue;
                     }
@@ -207,6 +328,17 @@ impl Index<'_> {
                 signature.push_str(&sources.reads.join(", "));
             }
             if let Some(mut sym) = self.symbol(stmt, table, &name, Kind::Function, signature) {
+                if sql_refs.len() < 4097 {
+                    if !stmt.has_error() {
+                        columns(stmt, self, target, &mut labels);
+                    }
+                    sql_refs.extend(
+                        labels
+                            .into_iter()
+                            .take(4097 - sql_refs.len())
+                            .map(|label| (label, out.len())),
+                    );
+                }
                 sym.name = op.into();
                 out.push(sym);
                 if simple {

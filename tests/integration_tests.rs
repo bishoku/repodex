@@ -2630,7 +2630,7 @@ class Dao {
     let jdbc = call("dependents", json!({"query":"pay.orders"})).await;
     assert_eq!(
         jdbc["dependents"][0]["matched_imports"],
-        json!(["JDBC READ SELECT pay.orders Dao.find"]),
+        json!(["JDBC READ SELECT pay.orders Dao.find.SQL.SELECT[0]"]),
         "{jdbc}"
     );
     let deps = call("dependents", json!({"path":"db.sql"})).await;
@@ -2638,7 +2638,7 @@ class Dao {
     assert_eq!(deps["total_dependents"], 3, "{deps}");
     assert_eq!(
         deps["dependents"][2]["matched_imports"],
-        json!(["WRITE UPDATE pay.users"])
+        json!(["WRITE UPDATE pay.users pay.users.UPDATE[0]"])
     );
     let by_query = call(
         "dependents",
@@ -2834,4 +2834,96 @@ class Order {{
         .find(|f| f["path"] == "Native.java")
         .unwrap();
     assert_eq!(native["affected_symbols"], json!(["Native.read", name]));
+}
+
+#[tokio::test]
+async fn spring_discovery_returns_readable_selectors_and_keys_without_values() {
+    let work = TempDir::new().unwrap();
+    let upstream = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    run_git(work.path(), &["init", "-b", "main"]);
+    for (path,source) in [
+      ("Controller.java",r#"package pay;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.transaction.annotation.Transactional;
+@RestController @RequestMapping("/api/orders")
+class Controller {
+ @Value("${payment.retry-count:secret}") int retry;
+ Controller(Payment p){}
+ @GetMapping("/{id}") @Transactional
+ String find(long id){return "found";}
+ @PostMapping String find(String id){return id;}
+}"#),
+      ("Payment.java","package pay; interface Payment {}"),
+      ("Impl.java","package pay; import org.springframework.stereotype.Service; @Service class Impl implements Payment {}"),
+      ("Settings.java",r#"import org.springframework.boot.context.properties.ConfigurationProperties;
+@ConfigurationProperties(prefix="payment") class Settings { int retryCount; }"#),
+      ("application.yml","payment:\n  retry-count: secret\n"),
+      ("application-prod.properties","payment.retry-count=secret\n"),
+      ("Dao.java",r#"package pay; import org.springframework.jdbc.core.JdbcTemplate;
+class Dao { JdbcTemplate db; void run(){db.queryForList(Queries.FIND);} }"#)
+    ] {write_repo_file(work.path(),path,source)}
+    let mut commits = Vec::new();
+    for t in ["orders", "archive"] {
+        write_repo_file(
+            work.path(),
+            "Queries.java",
+            &format!(
+                r#"package pay; class Queries {{ public static final String FIND="SELECT status FROM pay.{t}"; }}"#
+            ),
+        );
+        run_git(work.path(), &["add", "."]);
+        run_git(work.path(), &["commit", "-m", t]);
+        commits.push(run_git(work.path(), &["rev-parse", "HEAD"]));
+    }
+    run_git(
+        upstream.path(),
+        &[
+            "clone",
+            "--bare",
+            work.path().to_str().unwrap(),
+            "scm/PAY/demo.git",
+        ],
+    );
+    let app = build_router(AppState::new(test_config(upstream.path(), data.path())).unwrap());
+    let call = async |op: &str, mut args: Value| {
+        args["project_key"] = json!("PAY");
+        args["repo_slug"] = json!("demo");
+        let (status, _, value) =
+            send_json(&app, "POST", &format!("/v1/code/{op}"), Some(args), None).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        value
+    };
+    for query in ["GET /api/orders/{id}", "/api/orders/{id}", "@Transactional"] {
+        let hit = call(
+            "symbols",
+            json!({"query":query,"kinds":["method"],"match_mode":"exact"}),
+        )
+        .await;
+        assert_eq!(hit["total_matches"], 1, "{hit}");
+        let sym = &hit["matches"][0];
+        assert_eq!(sym["qualified_name"], "Controller.find(long)");
+        let read=call("read",json!({"path":sym["path"],"symbol_name":sym["qualified_name"],"git_ref":hit["resolved_commit"]})).await;
+        assert!(read["content"].as_str().unwrap().contains("found"));
+    }
+    let deps = call("dependents", json!({"path":"Payment.java"})).await;
+    assert_eq!(deps["total_dependents"], 2, "{deps}");
+    assert!(deps
+        .to_string()
+        .contains("INJECT Payment Controller.Controller"));
+    let keys = call("dependents", json!({"query":"payment.retry-count"})).await;
+    assert_eq!(keys["total_dependents"], 4, "{keys}");
+    assert!(!keys.to_string().contains("secret"));
+    let values = call("symbols", json!({"query":"@Value"})).await;
+    assert_eq!(values["total_matches"], 1);
+    assert!(!values.to_string().contains("secret"));
+    for i in [0, 1, 0] {
+        let sql = call(
+            "dependents",
+            json!({"query":"pay.orders.status","path_glob":"Dao.java","git_ref":commits[i]}),
+        )
+        .await;
+        assert_eq!(sql["total_dependents"], 1 - i, "{sql}");
+    }
 }

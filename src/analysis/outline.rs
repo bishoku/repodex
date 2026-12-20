@@ -9,6 +9,8 @@ use crate::models::{SymbolKind, SymbolNode};
 /// Compact structural index of a single file, safe to cache in RAM by `blob_sha`.
 #[derive(Debug, Clone)]
 pub struct ParsedFileIndex {
+    pub(crate) config_keys: Vec<String>,
+    pub(crate) sql_refs: Vec<(String, usize)>,
     pub(crate) incomplete: bool,
     pub java: Option<Box<java::JavaFile>>,
     pub language: String,
@@ -45,6 +47,12 @@ pub(crate) fn index_tree(
     let total_lines = count_lines(source);
     let Some(tree) = tree else {
         return ParsedFileIndex {
+            config_keys: if lang == SupportedLanguage::Properties {
+                property_keys(source)
+            } else {
+                Vec::new()
+            },
+            sql_refs: vec![],
             incomplete: lang.is_ast_supported(),
             java: None,
             language: lang.as_str().to_string(),
@@ -60,6 +68,7 @@ pub(crate) fn index_tree(
     let mut imports = Vec::new();
     let mut symbols = Vec::new();
 
+    let mut sql_refs = Vec::new();
     let mut incomplete = false;
     let mut java = None;
     let mut go_packages = Vec::new();
@@ -89,10 +98,15 @@ pub(crate) fn index_tree(
             extract_python(root, bytes, None, &mut symbols);
         }
         SupportedLanguage::PlainText => {}
-        _ => incomplete = extended::extract(lang, root, bytes, &mut imports, &mut symbols),
+        _ => {
+            incomplete =
+                extended::extract(lang, root, bytes, &mut imports, &mut symbols, &mut sql_refs)
+        }
     }
 
     ParsedFileIndex {
+        config_keys: Vec::new(),
+        sql_refs,
         incomplete,
         java,
         go_packages,
@@ -101,6 +115,32 @@ pub(crate) fn index_tree(
         imports,
         symbols,
     }
+}
+
+// Only literal keys. Ignore escaped keys and continuation lines, which
+// could be fragments of a value. Never retain a property's value.
+fn property_keys(source: &str) -> Vec<String> {
+    let mut continuation = false;
+    source
+        .lines()
+        .filter_map(|line| {
+            let s = line.trim_start();
+            if !continuation && s.starts_with(['#', '!']) {
+                return None;
+            }
+            let skip = continuation;
+            continuation = s.bytes().rev().take_while(|&c| c == b'\\').count() % 2 == 1;
+            let key = s.split(['=', ':', ' ', '\t']).next()?;
+            (!skip
+                && !key.is_empty()
+                && key.len() <= 256
+                && key
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "._-".contains(c)))
+            .then(|| key.to_owned())
+        })
+        .take(2049)
+        .collect()
 }
 
 pub fn count_lines(source: &str) -> usize {
